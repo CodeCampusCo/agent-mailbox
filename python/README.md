@@ -107,8 +107,9 @@ true. Make handlers idempotent, keyed on `message.id`.
 - Ids handed on are stored until their ack succeeds. After a restart they are not handed on again;
   `box.unacked()` lists them so you can ack them.
 - Each send is written to an outbox before its first request and removed on success or a definite
-  refusal. A 408, 429 or 507 may pass later, so it keeps the entry. The receive loop resends what is
-  left on start; `box.resend_outbox()` does it on demand.
+  refusal. A send refused with 408, 429 or 507 keeps its entry and will be resent with the same
+  `client_id`: the receive loop resends what is left on start, and `box.resend_outbox()` does it on
+  demand. Do not retry such a send yourself with a new `client_id`, or the message goes out twice.
 
 ### More than 100 fetched, unread messages
 
