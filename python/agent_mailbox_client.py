@@ -867,10 +867,15 @@ class Mailbox:
 
 
 def _shutdown(conn):
+    """Shut down the socket of a request another thread is making.
+
+    ssl.SSLSocket.shutdown() drops its SSL object before the syscall, and a send() racing it
+    then writes plaintext, the token included. socket.socket.shutdown() keeps the SSL object:
+    a racing send stays encrypted and fails on the shut socket."""
     sock = getattr(conn, "sock", None)
     if sock is not None:
         with contextlib.suppress(OSError):
-            sock.shutdown(socket.SHUT_RDWR)
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
 
 # Asyncio

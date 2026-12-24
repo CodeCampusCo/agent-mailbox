@@ -519,6 +519,23 @@ class Secrets(FakeCase):
         for secret in [credentials.token, code] + texts:
             self.assertNotIn(secret, output)
 
+    def test_shutting_down_a_tls_request_keeps_its_ssl_object(self):
+        import socket
+        import ssl
+        import types
+        context = ssl.create_default_context()
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        ours, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        tls = context.wrap_socket(ours, do_handshake_on_connect=False)
+        self.addCleanup(tls.close)
+        amc._shutdown(types.SimpleNamespace(sock=tls))
+        self.assertIsNotNone(tls._sslobj)  # a racing send() cannot fall back to a plain send
+        with self.assertRaises(OSError):
+            tls.send(b"Authorization: Bearer secret-token")
+        peer.settimeout(2)
+        self.assertEqual(peer.recv(100), b"")
+
 
 if __name__ == "__main__":
     unittest.main()
