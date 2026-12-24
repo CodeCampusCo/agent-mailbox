@@ -113,6 +113,22 @@ class Login(FakeCase):
             amc.redeem(server.url, "c", "robot")
         self.assertIn("new code", str(caught.exception))
 
+    def test_control_characters_in_credentials_are_invalid(self):
+        for url, address, token in ((self.fake.url, "robot@owner", "s3cr3t\r\nX-Evil: 1"),
+                                    (self.fake.url, "robot@owner", "s3cr3t\n"),
+                                    (self.fake.url, "robot@owner\r", "s3cr3t"),
+                                    (self.fake.url + "\n", "robot@owner", "s3cr3t"),
+                                    (self.fake.url, "robot@owner", "s3cr3t\x00"),
+                                    (self.fake.url, "robot@owner", "")):
+            with self.assertRaises(amc.Invalid, msg=repr((url, address))):
+                amc.Credentials(url, address, token)
+            path = os.path.join(self.tmp, "bad.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"url": url, "address": address, "token": token}, f)
+            with self.assertRaises(amc.Invalid) as caught:
+                amc.Credentials.load(path)
+            self.assertNotIn("s3cr3t", str(caught.exception))
+
 
 class Errors(FakeCase):
     def test_each_status_maps_to_its_error(self):

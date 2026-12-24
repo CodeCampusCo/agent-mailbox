@@ -43,6 +43,7 @@ MAX_RECIPIENTS = 20
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 FIRST_ID = "0" * 16
 SESSION_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 USER_AGENT = "agent-mailbox-client/" + __version__
 
 
@@ -240,6 +241,13 @@ class Credentials:
     url: str
     address: str
     token: str = dataclasses.field(repr=False)
+
+    def __post_init__(self):
+        for name in ("url", "address", "token"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value or CONTROL_RE.search(value):
+                raise Invalid(f"the credentials {name} must be a nonempty string without control characters")
+        server_origin(self.url)
 
     def save(self, path):
         """Write {url, address, token} to `path` with mode 0600, atomically. Creates its folder 0700."""
