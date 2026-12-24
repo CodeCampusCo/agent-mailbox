@@ -9,6 +9,7 @@ __version__ = "0.1.0"
 
 import argparse
 import asyncio
+import atexit
 import contextlib
 import dataclasses
 import decimal
@@ -29,7 +30,7 @@ import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import Executor, ThreadPoolExecutor
+from concurrent.futures import Executor, Future
 from urllib.parse import urlencode, urlsplit
 
 __all__ = [
@@ -1064,6 +1065,76 @@ def _shutdown(conn):
 # Asyncio
 
 
+class _Worker(Executor):
+    """One daemon thread that runs submitted calls in order.
+
+    ThreadPoolExecutor's threads are joined at interpreter exit, also after shutdown(wait=False),
+    so a call hung on the network held exit for its timeouts and retries. This thread is a daemon:
+    once shut down it never holds exit. A worker not shut down is still waited for at exit, by
+    the atexit hook below, as ThreadPoolExecutor's would be."""
+
+    def __init__(self, name):
+        self._name = name
+        self._queue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread = None
+        self._shut = False
+
+    def submit(self, fn, /, *args, **kwargs):
+        with self._lock:
+            if self._shut:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            future = Future()
+            self._queue.put((future, fn, args, kwargs))
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._work, name=self._name, daemon=True)
+                self._thread.start()
+                _open_workers.add(self)
+        return future
+
+    def _work(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn, args, kwargs = item
+            del item
+            if future.set_running_or_notify_cancel():
+                try:
+                    result = fn(*args, **kwargs)
+                except BaseException as error:
+                    future.set_exception(error)
+                else:
+                    future.set_result(result)
+            del future, fn, args, kwargs
+
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        with self._lock:
+            first, self._shut = not self._shut, True
+            thread = self._thread
+            if cancel_futures:
+                with contextlib.suppress(queue.Empty):
+                    while True:
+                        item = self._queue.get_nowait()
+                        if item is not None:
+                            item[0].cancel()
+            if first or cancel_futures:
+                self._queue.put(None)
+        _open_workers.discard(self)
+        if wait and thread is not None and thread is not threading.current_thread():
+            thread.join()
+
+
+_open_workers = set()
+
+
+@atexit.register
+def _finish_open_workers():
+    """At exit, let the calls of an AsyncMailbox not closed finish, as ThreadPoolExecutor would."""
+    for worker in list(_open_workers):
+        worker.shutdown(wait=True)
+
+
 class AsyncMailbox:
     """The same calls as coroutines. Never uses the event loop's default executor: send, list,
     read and ack run on one worker thread this object owns, or on `executor` if given."""
@@ -1071,7 +1142,7 @@ class AsyncMailbox:
     def __init__(self, credentials, state_dir=None, *, executor=None, **kwargs):
         self.mailbox = Mailbox(credentials, state_dir, **kwargs)
         self._own = executor is None
-        self._executor = executor or ThreadPoolExecutor(1, thread_name_prefix="agent-mailbox-call")
+        self._executor = executor or _Worker("agent-mailbox-call")
         if not isinstance(self._executor, Executor):
             raise TypeError("executor must be a concurrent.futures.Executor")
 

@@ -95,8 +95,8 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
 - `on_state` is called with `"ok"`, `"offline"` or `"updating"` on each change, so a screen can
   say "cannot reach the mailbox". The loop retries by itself.
 - `close()` stops the loop from any thread, also during a held wait, a TCP connect or a TLS
-  handshake, and waits up to
-  `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the same without waiting.
+  handshake, and waits up to `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the
+  same without waiting.
 - `close()` is final: after it, every call that would make a request (`send`, `list`, `read`,
   `ack`, `resend_outbox`, `receive`) raises `Closed`. After `stop()` you may call `receive` again.
 - A call under way in another thread ends too. `close()` shuts down its socket and the call raises
@@ -131,7 +131,9 @@ first ack fetches the newer mail. Consumers that ack late also make their sender
 ## asyncio
 
 `AsyncMailbox` offers the same calls as coroutines. It never uses the event loop's default
-executor: calls run on one worker thread it owns, or on an executor you pass. The receive thread
+executor: calls run on one worker thread it owns, or on an executor you pass. Its own worker is a
+daemon thread: once the mailbox is closed it never holds up interpreter exit, while the calls of
+one not closed are finished at exit, as a `ThreadPoolExecutor`'s would be. The receive thread
 hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
 
 ```python

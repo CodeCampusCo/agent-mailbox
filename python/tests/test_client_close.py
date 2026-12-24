@@ -2,13 +2,32 @@
 import asyncio
 import os
 import socket
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 import unittest
 from unittest import mock
 
-from support import FAST, FakeCase, Silent, amc, until
+from support import FAST, PYTHON, FakeCase, Silent, amc, until
+
+EXIT_AFTER_CLOSE = textwrap.dedent("""
+    import asyncio, socket, sys, time
+    sys.path.insert(0, sys.argv[1])
+    import agent_mailbox_client as amc
+    url, hang = sys.argv[2], sys.argv[3]
+    if hang == "resolver":  # a name lookup that never returns: nothing close() can shut down
+        socket.getaddrinfo = lambda *args, **kwargs: time.sleep(20)
+
+    async def main():
+        box = amc.AsyncMailbox(amc.Credentials(url, "robot@owner", "token"))  # default Timing: 10 s
+        ack = asyncio.ensure_future(box.ack(["0" * 15 + "1"]))
+        await asyncio.sleep(0.5)  # the ack is in its lookup, or its request to the hanging server
+        await box.close()
+        print("closed", flush=True)
+    asyncio.run(main())
+""")
 
 
 def in_thread(call):
@@ -199,6 +218,27 @@ class Connecting(FakeCase):
         self.assertLess(time.monotonic() - started, 0.5)
         self.assertIsInstance(ack.get("error"), amc.Closed)
         self.assertEqual(silent.count, 1)
+
+
+
+class InterpreterExit(unittest.TestCase):
+    def exit_after_close(self, hang):
+        """Seconds a process takes to exit after an AsyncMailbox close() with an ack hanging."""
+        silent = Silent()
+        self.addCleanup(silent.close)
+        started = time.monotonic()
+        done = subprocess.run([sys.executable, "-c", EXIT_AFTER_CLOSE, PYTHON, silent.url(), hang],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (0, "closed\n"), done.stderr)
+        if hang == "server":
+            self.assertEqual(silent.count, 1)
+        return time.monotonic() - started
+
+    def test_a_closed_async_mailbox_does_not_hold_exit_with_an_ack_on_a_hanging_server(self):
+        self.assertLess(self.exit_after_close("server"), 5)
+
+    def test_a_closed_async_mailbox_does_not_hold_exit_with_an_ack_in_a_hung_name_lookup(self):
+        self.assertLess(self.exit_after_close("resolver"), 5)
 
 
 if __name__ == "__main__":
