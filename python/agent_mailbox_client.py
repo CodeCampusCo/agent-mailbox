@@ -464,6 +464,8 @@ class Mailbox:
         self._delivered = set(self._state.delivered) if self._state else set()
         self._acked = set()  # acked ids a read may still return; pruned by a complete read
         self._hidden = set()
+        self._incomplete = False  # the last drain left unread mail it could not fetch
+        self._acks = 0  # acks so far, so a drain can tell that one landed during its read
         self._unreachable = None
         self._thread = None
         self._stop = threading.Event()
@@ -575,11 +577,12 @@ class Mailbox:
         with self._lock:
             self._acked |= set(ids)
             self._delivered -= set(ids)
-            hidden = bool(self._hidden)
+            self._acks += 1
+            blocked = bool(self._hidden) or self._incomplete
         if self._state:
             self._state.remove(ids)
         log.info("acked %d ids", len(ids))
-        if hidden:
+        if blocked:
             self._request_drain()
         marked = result.get("marked")
         return marked if isinstance(marked, int) else 0
@@ -800,6 +803,8 @@ class Mailbox:
         Returns the highest id read, the ids read, and whether the last read left nothing unread."""
         highest, seen, complete = FIRST_ID, set(), False
         while not self._stop.is_set():
+            with self._lock:
+                acks = self._acks
             result = self._call("POST", "read", body={"limit": self.timing.read_batch}, track=self._track)
             batch = result.get("messages")
             if not isinstance(batch, list) or not isinstance(result.get("remaining"), int):
@@ -815,6 +820,9 @@ class Mailbox:
                         self._delivered.add(message.id)
                         new.append(message)
                 self._hidden -= seen
+                self._incomplete = not complete
+                if not complete and self._acks != acks:  # an ack may have made more mail readable
+                    self._wake.set()
                 if complete:
                     self._hidden.clear()
                     self._acked &= seen

@@ -163,6 +163,66 @@ class Races(FakeCase):
         self.assertTrue(until(lambda: sent[-1] in got.ids, 4))
         self.assertLess(time.monotonic() - started, 2)
 
+    def fill_fetched(self, count):
+        """`count` messages to robot, all fetched before (seen) and unread."""
+        sent = [self.send(("lead@owner", "one@owner")[i % 2], "robot", f"m{i}")["id"] for i in range(count)]
+        for message in self.fake.mail:
+            message["seen"].add("robot@owner")
+        return sent
+
+    def test_an_ack_after_the_drain_and_before_the_wait_is_settled_still_drains(self):
+        sent = self.fill_fetched(101)  # the read returns 1..100; 101 stays hidden behind them
+        box = self.box()
+        got = Collector()
+        inside, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        settle = box._after_wait
+
+        def after_wait(*args):
+            inside.set()
+            go.wait(5)  # the drain after the wait has read; its result is not settled yet
+            settle(*args)
+
+        box._after_wait = after_wait
+        box.receive(got, "robot")
+        self.assertTrue(inside.wait(5))
+        self.assertEqual(got.ids, sent[:100])
+        box.ack(sent[:100])
+        go.set()
+        self.assertTrue(until(lambda: sent[-1] in got.ids, 3))
+
+    def test_an_ack_during_a_read_after_a_complete_drain_still_drains(self):
+        sent = self.fill_fetched(100)
+        box = self.box()
+        got = Collector()
+        reads, reading, go_read, answered, go_on = [0], *(threading.Event() for _ in range(4))
+        for event in (go_read, go_on):
+            self.addCleanup(event.set)
+
+        def before(route):
+            if route == "read":
+                reads[0] += 1
+                if reads[0] == 2:  # the read after the wait for the new message
+                    reading.set()
+                    go_read.wait(5)
+
+        def after(route):
+            if route == "read" and reads[0] == 2:
+                answered.set()
+                go_on.wait(5)
+
+        hook_calls(box, before=before, after=after)
+        box.receive(got, "robot")
+        self.assertTrue(until(lambda: got.ids == sent))  # the first drain read everything
+        newest = self.send("one@owner", "robot", "newest")["id"]
+        self.assertTrue(reading.wait(5))
+        self.fake.mail[-1]["seen"].add("robot@owner")  # fetched before, so it sorts after 1..100
+        go_read.set()
+        self.assertTrue(answered.wait(5))  # the server answered 1..100 with one remaining
+        box.ack(sent)  # lands before the client handles that answer
+        go_on.set()
+        self.assertTrue(until(lambda: newest in got.ids, 3))
+
     def close_during(self, route, state_dir=None):
         timing = amc.Timing(**{**FAST.__dict__, "close_timeout": 0.2})
         box = self.box(timing=timing, state_dir=state_dir)
