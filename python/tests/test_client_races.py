@@ -334,6 +334,29 @@ class Races(FakeCase):
         self.assertEqual(states, ["ok"])  # from the join, before close()
         self.assertEqual(self.calls("read") + self.calls("wait"), 0)
 
+    def test_close_during_an_outbox_retry_backoff_ends_the_thread_at_once(self):
+        state = os.path.join(self.tmp, "state")
+        credentials = self.creds()
+        self.fake.updating = True
+        with self.assertRaises(amc.Updating):
+            self.box(credentials=credentials, state_dir=state).send("one", "kept")
+        self.fake.updating = False
+        self.fake.send_responses = [500] * 5
+        backing_off = threading.Event()
+
+        def delay(timing, failures, rand=None):
+            backing_off.set()
+            return 30
+
+        timing = amc.Timing(**{**FAST.__dict__, "close_timeout": 0.2})
+        box = self.box(credentials=credentials, state_dir=state, timing=timing)
+        with mock.patch.object(amc.Timing, "offline_delay", delay):
+            box.receive(Collector(), "robot")
+            self.assertTrue(backing_off.wait(5))
+            box.close()
+            self.assertTrue(box.wait_stopped(2))
+        self.assertEqual(len(os.listdir(os.path.join(state, "outbox"))), 1)
+
     def test_two_concurrent_receive_calls_give_one_loop_and_a_clear_error(self):
         box = self.box()
         real = threading.Thread

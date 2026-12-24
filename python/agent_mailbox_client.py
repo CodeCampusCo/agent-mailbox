@@ -533,7 +533,9 @@ class Mailbox:
         return self._http.call(method, route, token=self.credentials.token, secrets=(self.credentials.token,),
                                timeout=kwargs.pop("timeout", self.timing.request_timeout), track=track, **kwargs)
 
-    def _retrying(self, attempt):
+    def _retrying(self, attempt, stop=None):
+        """Retry Offline. With `stop` (the receive loop's), a backoff ends with _Stopped as soon as
+        it is set, so close() does not leave the thread asleep."""
         failures = 0
         while True:
             try:
@@ -542,7 +544,11 @@ class Mailbox:
                 failures += 1
                 if failures >= self.timing.send_attempts:
                     raise
-                time.sleep(self.timing.offline_delay(failures))
+                delay = self.timing.offline_delay(failures)
+                if stop is None:
+                    time.sleep(delay)
+                elif stop.wait(delay):
+                    raise _Stopped
 
     def send(self, to, text, client_id=None):
         """POST /api/send. Returns {id, recipients}. Retries Offline with the same client_id."""
@@ -556,7 +562,7 @@ class Mailbox:
             self._state.put(entry)
         return self._send(entry)
 
-    def _send(self, entry):
+    def _send(self, entry, stop=None):
         def attempt():
             result = self._call("POST", "send", body=entry)
             if not isinstance(result.get("id"), str) or not isinstance(result.get("recipients"), list):
@@ -564,7 +570,7 @@ class Mailbox:
             return result
 
         try:
-            result = self._retrying(attempt)
+            result = self._retrying(attempt, stop)
         except (Offline, Updating, Revoked) as error:
             error.client_id = entry["client_id"]
             raise
@@ -591,7 +597,7 @@ class Mailbox:
             if stop is not None and stop.is_set():
                 raise _Stopped
             try:
-                results.append(self._send(entry))
+                results.append(self._send(entry, stop))
             except (Offline, Updating, Revoked):
                 raise
             except MailboxError as error:
