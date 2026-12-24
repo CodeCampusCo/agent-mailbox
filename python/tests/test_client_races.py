@@ -120,6 +120,50 @@ class Races(FakeCase):
         self.assertTrue(until(lambda: sent[-1] in got.ids, 4))
         self.assertLess(time.monotonic() - started, 2)
 
+    def close_during(self, route, state_dir=None):
+        timing = amc.Timing(**{**FAST.__dict__, "close_timeout": 0.2})
+        box = self.box(timing=timing, state_dir=state_dir)
+        inside, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def after(r):
+            if r == route:
+                inside.set()
+                go.wait(5)
+
+        hook_calls(box, after=after)
+        states = []
+        return box, inside, go, states
+
+    def test_close_during_join_makes_no_callback_and_no_more_requests(self):
+        box, inside, go, states = self.close_during("join")
+        box.receive(Collector(), "robot", on_state=states.append)
+        self.assertTrue(inside.wait(5))
+        box.close()
+        calls = len(self.fake.calls)
+        go.set()
+        self.assertTrue(box.wait_stopped(2))
+        self.assertEqual((states, len(self.fake.calls)), ([], calls))
+
+    def test_close_during_the_outbox_resend_stops_before_the_next_entry(self):
+        state = os.path.join(self.tmp, "state")
+        credentials = self.creds()
+        self.fake.updating = True
+        early = self.box(credentials=credentials, state_dir=state)
+        for text in ("one", "two"):
+            with self.assertRaises(amc.Updating):
+                early.send("one", text)
+        self.fake.updating = False
+        box, inside, go, states = self.close_during("send", state_dir=state)
+        box.receive(Collector(), "robot", on_state=states.append)
+        self.assertTrue(inside.wait(5))
+        box.close()
+        go.set()
+        self.assertTrue(box.wait_stopped(2))
+        self.assertEqual(len(self.fake.mail), 1)
+        self.assertEqual(states, ["ok"])  # from the join, before close()
+        self.assertEqual(self.calls("read") + self.calls("wait"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

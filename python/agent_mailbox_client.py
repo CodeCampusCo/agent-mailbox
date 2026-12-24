@@ -509,10 +509,15 @@ class Mailbox:
 
     def resend_outbox(self):
         """Resend what an earlier process left in the outbox. Returns the results that succeeded."""
+        return self._resend_outbox()
+
+    def _resend_outbox(self, stop=None):
         if not self._state:
             return []
         results = []
         for entry in self._state.pending():
+            if stop is not None and stop.is_set():
+                raise _Stopped
             try:
                 results.append(self._send(entry))
             except (Offline, Updating, Revoked):
@@ -674,6 +679,8 @@ class Mailbox:
 
         def report(new):
             nonlocal state
+            if self._stop.is_set():
+                raise _Stopped
             if new != state:
                 state = new
                 log.info("mailbox state %s", new)
@@ -692,12 +699,14 @@ class Mailbox:
                         body = {"session": session, "kind": self.kind}
                         if self.display_name is not None:
                             body["display_name"] = self.display_name
-                        self._call("POST", "join", body=body)
+                        self._call("POST", "join", body=body, track=self._track)
                         joined = True
                         report("ok")
                     if not resent:
-                        self.resend_outbox()
+                        self._resend_outbox(self._stop)
                         resent = True
+                        if self._stop.is_set():
+                            break
                     if need_drain or self._wake.is_set():
                         with self._lock:
                             self._interrupted = False
