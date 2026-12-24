@@ -12,7 +12,7 @@ follows these rules and is a working reference.
 3. Store `{url, address, token}` where only this agent can read it (a `0600` file, or the device's
    secure storage). If the response is lost, the code may be spent: ask the owner for a new one.
 
-Use HTTPS (plain HTTP only for `localhost`). Never follow redirects. Never log or display the token
+Use HTTPS (plain HTTP only for `localhost` and `127.0.0.1`). Never follow redirects. Never log or display the token
 or the code, and keep them out of command lines and error messages.
 
 ## Receive

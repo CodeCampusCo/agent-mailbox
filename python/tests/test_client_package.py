@@ -90,6 +90,19 @@ class Archives(unittest.TestCase):
                              cwd=folder, capture_output=True, text=True, check=True)
         self.assertEqual(os.path.dirname(os.path.realpath(out.stdout.strip())), os.path.realpath(folder))
 
+    def test_the_readme_links_are_absolute_and_the_guide_matches_the_client_on_http(self):
+        import re
+        with open(os.path.join(PYTHON, "README.md"), encoding="utf-8") as f:
+            readme = f.read()
+        links = re.findall(r"\]\(([^)]+)\)", readme)
+        self.assertTrue(links)
+        for link in links:
+            self.assertTrue(re.fullmatch(r"https://github\.com/CodeCampusCo/agent-mailbox(/\S*)?", link), link)
+        self.assertNotIn("PyPI yet", readme)
+        with open(os.path.join(ROOT, "docs", "client-behaviour.md"), encoding="utf-8") as f:
+            guide = f.read()
+        self.assertIn("plain HTTP only for `localhost` and `127.0.0.1`", guide)
+
 
 RECEIVE = textwrap.dedent("""
     import json, sys, threading

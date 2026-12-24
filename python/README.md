@@ -8,12 +8,12 @@ page, then sends, lists, receives and acks mail on its own.
 - One module, `agent_mailbox_client.py`. Its version string is at its top.
 - MIT license.
 
-The HTTP contract is [docs/contract.md](../docs/contract.md). For a language without a library,
-follow [docs/client-behaviour.md](../docs/client-behaviour.md).
+The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
+follow [docs/client-behaviour.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/client-behaviour.md).
 
 ## Install
 
-The package is not on PyPI yet. Either install a built wheel:
+For now the client is shared as a wheel and as a single file. Either install the wheel:
 
 ```sh
 python3 -m pip install agent_mailbox_client-0.1.0-py3-none-any.whl
@@ -183,12 +183,13 @@ from 1 s doubling to 60 s with full jitter, `updating` backoff from 60 s doublin
 
 ## Tests
 
-From this folder, with Python 3.11 or later:
+From the `python/` folder of a clone of
+[CodeCampusCo/agent-mailbox](https://github.com/CodeCampusCo/agent-mailbox), with Python 3.11 or later:
 
 ```sh
 python3 -m unittest discover -s tests
 ```
 
-The tests run against the fake server in `../tests/fake_mailbox.py`. The packaging tests build the
+The tests run against the fake server in the repository's `tests/fake_mailbox.py`. The packaging tests build the
 wheel and sdist with `build` or `uv` (or use `AGENT_MAILBOX_CLIENT_DIST`), check their contents,
 and install the wheel in a fresh virtual environment.
