@@ -172,7 +172,8 @@ A failed send's `Offline`, `Updating` or `Revoked` carries `.client_id`, so you 
 `Mailbox(..., timing=amc.Timing(...))` changes the defaults, none of which has a measured basis:
 wait hold 50 s with a 55 s transport timeout, 10 s for other calls, read batch 100, network backoff
 from 1 s doubling to 60 s with full jitter, `updating` backoff from 60 s doubling to 300 s plus up to
-20% jitter, 2 s for `close()`, and 3 attempts per send or ack.
+20% jitter, 2 s for `close()`, and 3 attempts per send or ack. Every time must be a finite number
+above 0, the read batch 1 to 100 and the attempts at least 1, or `Timing` raises `Invalid`.
 
 ## Security
 

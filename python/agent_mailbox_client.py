@@ -11,11 +11,13 @@ import argparse
 import asyncio
 import contextlib
 import dataclasses
+import decimal
 import getpass
 import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import queue
 import random
@@ -104,6 +106,16 @@ class Timing:
     updating_cap: float = 300   # ... up to this, plus up to 20% jitter
     close_timeout: float = 2    # how long close() waits for the receive thread
     send_attempts: int = 3      # send and ack attempts within one call on Offline
+
+    def __post_init__(self):
+        for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if field.type is int:
+                top = 100 if field.name == "read_batch" else None
+                if type(value) is not int or value < 1 or (top and value > top):
+                    raise Invalid(f"Timing.{field.name} must be a whole number from 1" + (f" to {top}" if top else ""))
+            elif type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise Invalid(f"Timing.{field.name} must be a finite number of seconds above 0")
 
     def offline_delay(self, failures, rand=random.random):
         """Full jitter: uniform in [0, min(cap, base * 2**(failures - 1))]."""
@@ -820,7 +832,7 @@ class Mailbox:
                 on_end()
 
     def _wait(self, session, cursor):
-        query = {"session": session, "after": cursor, "hold": f"{self.timing.hold:g}"}
+        query = {"session": session, "after": cursor, "hold": _decimal(self.timing.hold)}
         result = self._call("GET", "wait", query=query, read_timeout=self.timing.wait_timeout,
                             track=self._track_wait)
         pending = result.get("pending")
@@ -884,6 +896,12 @@ class Mailbox:
         if changed and value:
             log.warning("%d newer messages up to %s cannot be fetched until some fetched mail is acked",
                         value.count, value.highest_id)
+
+
+def _decimal(seconds):
+    """A positive finite number as plain decimal digits, never an exponent: 1e-05 is 0.00001."""
+    text = format(decimal.Decimal(repr(seconds)), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def _ack_chunks(ids):

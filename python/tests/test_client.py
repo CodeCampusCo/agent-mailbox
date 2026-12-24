@@ -190,6 +190,18 @@ class Errors(FakeCase):
             self.assertNotIn("plainsecret", str(caught.exception))
             self.assertIn("HTTP 418", str(caught.exception))
 
+    def test_timing_is_checked_and_the_hold_is_sent_as_plain_decimals(self):
+        for bad in ({"hold": 0}, {"hold": -1}, {"hold": float("nan")}, {"hold": float("inf")}, {"hold": "50"},
+                    {"hold": True}, {"wait_timeout": 0}, {"offline_cap": -0.5}, {"close_timeout": None},
+                    {"read_batch": 0}, {"read_batch": 101}, {"read_batch": 50.0}, {"send_attempts": 0}):
+            with self.assertRaises(amc.Invalid, msg=bad):
+                amc.Timing(**bad)
+        box = self.box(timing=amc.Timing(**{**FAST.__dict__, "hold": 1e-05}))
+        box.receive(Collector(), "robot")
+        self.assertTrue(until(lambda: self.calls("wait") >= 2))
+        holds = {a["hold"] for _, p, a in self.fake.calls if p == "/api/wait"}
+        self.assertEqual((holds, box.error), ({"0.00001"}, None))
+
     def test_backoff_stays_within_its_caps(self):
         timing = amc.Timing()
         self.assertEqual((timing.hold, timing.wait_timeout, timing.read_batch, timing.close_timeout), (50, 55, 100, 2))
