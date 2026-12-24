@@ -131,9 +131,12 @@ first ack fetches the newer mail. Consumers that ack late also make their sender
 ## asyncio
 
 `AsyncMailbox` offers the same calls as coroutines. It never uses the event loop's default
-executor: calls run on one worker thread it owns, or on an executor you pass. Its own worker is a
-daemon thread: once the mailbox is closed it never holds up interpreter exit, while the calls of
-one not closed are finished at exit, as a `ThreadPoolExecutor`'s would be. The receive thread
+executor. It owns two worker threads: `ack` (and the storing of handed-on ids) runs on one, `send`,
+`list`, `read` and `resend_outbox` on the other, so an ack hung on the network never delays a send.
+Calls on the same thread run one at a time, in order. If you pass an `executor`, every call runs
+there instead. Its own workers are daemon threads: once the mailbox is closed they never hold up
+interpreter exit, while the calls of one not closed are finished at exit, as a
+`ThreadPoolExecutor`'s would be. The receive thread
 hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
 
 ```python
@@ -193,6 +196,19 @@ wait hold 50 s with a 55 s transport timeout, 10 s for other calls, read batch 1
 from 1 s doubling to 60 s with full jitter, `updating` backoff from 60 s doubling to 300 s plus up to
 20% jitter, 2 s for `close()`, and 3 attempts per send or ack. Every time must be a finite number
 above 0, the read batch 1 to 100 and the attempts at least 1, or `Timing` raises `Invalid`.
+
+No call has a hard bound on its total time:
+
+- The 10 s (and the wait's 55 s) is a timeout per socket operation, not per request: it bounds the
+  TCP connect, the TLS handshake and each send or receive on the socket. A server that answers
+  slowly, a little at a time, keeps a request going longer.
+- Name resolution (DNS) has no timeout of its own: it takes as long as the system resolver does,
+  and `close()` cannot end it.
+- A send or ack makes up to 3 attempts, with a backoff between them.
+
+If you need a deadline, keep it yourself, for example with `asyncio.wait_for` around an
+`AsyncMailbox` call, and `close()` the mailbox when it passes: that ends any request under way
+except a name lookup.
 
 ## Security
 

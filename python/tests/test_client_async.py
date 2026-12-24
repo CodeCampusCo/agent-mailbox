@@ -71,6 +71,32 @@ class Async(FakeCase):
         self.run_async(main)
         self.assertTrue(names[0].startswith("caller-pool"))
 
+    def test_a_hung_ack_does_not_delay_a_send(self):
+        box = self.abox()
+        acking, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        names = {}
+
+        def hung_ack(ids):
+            names["ack"] = threading.current_thread().name
+            acking.set()
+            release.wait(10)  # as an ack retrying against a server that never answers
+            return 0
+
+        box.mailbox.ack = hung_ack
+
+        async def main():
+            ack = asyncio.ensure_future(box.ack(["0" * 15 + "1"]))
+            while not acking.is_set():
+                await asyncio.sleep(0.01)
+            sent = await asyncio.wait_for(box.send("lead", "while the ack hangs"), 2)
+            release.set()
+            await ack
+            await box.close()
+            return sent
+        self.assertEqual([r["address"] for r in self.run_async(main)["recipients"]], ["lead@owner"])
+        self.assertEqual(names["ack"], "agent-mailbox-ack")
+
     def test_breaking_out_of_messages_stops_the_receive_thread(self):
         box = self.abox()
 

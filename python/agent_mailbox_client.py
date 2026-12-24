@@ -1137,22 +1137,25 @@ def _finish_open_workers():
 
 class AsyncMailbox:
     """The same calls as coroutines. Never uses the event loop's default executor: send, list,
-    read and ack run on one worker thread this object owns, or on `executor` if given."""
+    read and resend_outbox run on one worker thread this object owns, and ack and the storing of
+    handed-on ids on a second, so an ack hung on the network never delays a send. With
+    `executor`, all of them run there instead."""
 
     def __init__(self, credentials, state_dir=None, *, executor=None, **kwargs):
+        if executor is not None and not isinstance(executor, Executor):
+            raise TypeError("executor must be a concurrent.futures.Executor")
         self.mailbox = Mailbox(credentials, state_dir, **kwargs)
         self._own = executor is None
         self._executor = executor or _Worker("agent-mailbox-call")
-        if not isinstance(self._executor, Executor):
-            raise TypeError("executor must be a concurrent.futures.Executor")
+        self._acker = executor or _Worker("agent-mailbox-ack")
 
     @property
     def address(self):
         return self.mailbox.address
 
-    async def _run(self, fn, *args):
+    async def _run(self, fn, *args, executor=None):
         self.mailbox._check_open()  # not the executor's RuntimeError once close() shut it down
-        return await asyncio.get_running_loop().run_in_executor(self._executor, fn, *args)
+        return await asyncio.get_running_loop().run_in_executor(executor or self._executor, fn, *args)
 
     async def send(self, to, text, client_id=None):
         return await self._run(self.mailbox.send, to, text, client_id)
@@ -1164,7 +1167,7 @@ class AsyncMailbox:
         return await self._run(self.mailbox.read, limit)
 
     async def ack(self, ids):
-        return await self._run(self.mailbox.ack, ids)
+        return await self._run(self.mailbox.ack, ids, executor=self._acker)
 
     async def resend_outbox(self):
         return await self._run(self.mailbox.resend_outbox)
@@ -1177,9 +1180,9 @@ class AsyncMailbox:
         return self.mailbox.unreachable
 
     async def _hand_on(self, item):
-        """Store `item` as handed on in the worker thread. If this task is cancelled meanwhile,
+        """Store `item` as handed on, on the ack worker thread. If this task is cancelled meanwhile,
         forget it only once the store has run, so a late store cannot leave it behind."""
-        future = self._executor.submit(self.mailbox._handing_on, item)
+        future = self._acker.submit(self.mailbox._handing_on, item)
         try:
             await asyncio.wrap_future(future)
         except BaseException:
@@ -1249,6 +1252,7 @@ class AsyncMailbox:
                 await asyncio.sleep(0.01)
         if self._own:
             self._executor.shutdown(wait=False)
+            self._acker.shutdown(wait=False)
 
     async def __aenter__(self):
         return self
