@@ -34,6 +34,8 @@ class FakeMailbox:
         self.drop_wait = 0
         self.drop_send = False
         self.fail_mark = False
+        self.drop_mark = False
+        self.updating = False
         self.stall_wait = False
         self.stalled, self.stall_release = threading.Event(), threading.Event()
         self.send_responses = []
@@ -115,6 +117,12 @@ class FakeMailbox:
                                 "last_seen": None, "active": active, "role": role}
         return code
 
+    def revoke(self, token):
+        """Revoke one token; a wait it holds ends with 401."""
+        with self.wake:
+            self.tokens.pop(token, None)
+            self.wake.notify_all()
+
     def unread(self, address):
         return [m for m in self.mail if address in m["to"] and address not in m["read"]]
 
@@ -189,6 +197,8 @@ class FakeMailbox:
         verb, required = shapes.get(route, ("", set()))
         if method != verb or path != "/api/" + route:
             raise Fault(400, "invalid")
+        if self.updating:
+            raise Fault(503, "updating", "The mailbox is updating. Try again in a few minutes.")
         address = self.active_address(token)
         if route != "redeem":
             if not address:
@@ -264,6 +274,9 @@ class FakeMailbox:
                 if m["id"] in ids and address in m["seen"]:
                     m["read"].add(address)
                     marked += 1
+            if self.drop_mark:
+                self.drop_mark = False
+                return None
             return {"marked": marked}
         return self.wait(address, token, args)
 

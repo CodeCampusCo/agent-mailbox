@@ -1,4 +1,5 @@
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -206,6 +207,29 @@ class FakeContract(FakeCase):
             self.assertEqual(self.wire("send", dict(body, client_id=str(i)), lead)[0], 200)
         error(self.wire("send", dict(body, client_id="cap"), lead), 429, "recipient_full")
 
+
+    def test_updating_revoking_one_token_and_dropped_mark_response(self):
+        lead, one = self.redeem("lead@owner"), self.redeem("one@owner")
+        self.fake.updating = True
+        self.assertEqual(self.wire("list", token=lead), (503, {"error": "updating",
+                         "message": "The mailbox is updating. Try again in a few minutes."}))
+        self.fake.updating = False
+        self.assertEqual(self.wire("send", {"to": ["one"], "text": "hi", "client_id": "c"}, lead)[0], 200)
+        mid = self.wire("read", {}, one)[1]["messages"][0]["id"]
+        self.fake.drop_mark = True
+        with self.assertRaises((OSError, http.client.HTTPException)):
+            self.wire("mark_read", {"ids": [mid]}, one)
+        self.assertEqual(self.wire("list", token=one)[1]["unread"], 0)
+        self.assertEqual(self.wire("mark_read", {"ids": [mid]}, one), (200, {"marked": 0}))
+        self.fake.codes["again"] = "one@owner", self.fake.now() + 600
+        other = self.wire("redeem", {"code": "again", "kind": "k"})[1]["token"]
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(self.wire, "wait", token=one, session="s", hold="30")
+            self.assertTrue(wait_for(lambda: self.fake.waiters))
+            self.fake.revoke(one)
+            self.assertEqual(waiting.result(timeout=3)[0], 401)
+        self.assertEqual(self.wire("list", token=one)[0], 401)
+        self.assertEqual(self.wire("list", token=other)[0], 200)
 
 class Client(FakeCase):
     def test_all_client_requests_use_mailbox_user_agent(self):
