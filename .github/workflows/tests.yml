@@ -1,0 +1,23 @@
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    # The main ruleset requires these two names.
+    name: test (${{ matrix.os }}, ${{ matrix.python }})
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: "3.9", runner: ubuntu-24.04}  # 26.04 has no Python 3.9
+          - {os: macos-latest, python: "3.x", runner: macos-latest}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python3 -m unittest discover -s tests -v
