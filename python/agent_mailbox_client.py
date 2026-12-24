@@ -501,8 +501,14 @@ class Mailbox:
         return self._send(entry)
 
     def _send(self, entry):
+        def attempt():
+            result = self._call("POST", "send", body=entry)
+            if not isinstance(result.get("id"), str) or not isinstance(result.get("recipients"), list):
+                raise Offline("could not read the mailbox server's answer to a send")
+            return result
+
         try:
-            result = self._retrying(lambda: self._call("POST", "send", body=entry))
+            result = self._retrying(attempt)
         except (Offline, Updating, Revoked) as error:
             error.client_id = entry["client_id"]
             raise

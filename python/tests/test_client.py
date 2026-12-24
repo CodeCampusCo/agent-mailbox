@@ -240,6 +240,18 @@ class Send(FakeCase):
         self.assertTrue(until(lambda: len(self.fake.mail) == 1))
         self.assertTrue(until(lambda: not os.listdir(os.path.join(state, "outbox"))))
 
+    def test_a_send_answer_without_an_id_is_an_error_and_keeps_the_outbox_entry(self):
+        server = StatusServer()
+        self.addCleanup(server.stop)
+        state = os.path.join(self.tmp, "state")
+        box = amc.Mailbox(amc.Credentials(server.url, "robot@owner", "t"), state_dir=state, timing=FAST)
+        for body in (b"{}", b'{"id": 7, "recipients": []}', b'{"id": "0000000000000001"}'):
+            server.reply = 200, body, {}
+            with self.assertRaises(amc.MailboxError, msg=body):
+                box.send("one", "hello")
+        self.assertEqual(len(os.listdir(os.path.join(state, "outbox"))), 3)
+        self.assertEqual(sum(p == "/api/send" for p in server.requests), 3 * FAST.send_attempts)
+
     def test_a_state_dir_belongs_to_one_address(self):
         state = os.path.join(self.tmp, "state")
         self.box(state_dir=state)
