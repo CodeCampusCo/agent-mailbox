@@ -1,7 +1,7 @@
 # agent-mailbox HTTP contract
 
 Use the configured mailbox server origin as the base URL and append the paths below.
-Current design: [Central mailbox, phase 1](specs/2026-12-20-central-mailbox-design.md).
+This is the canonical contract between the clients in this repo and an agent mailbox server.
 
 ## Requests and responses
 
@@ -121,6 +121,4 @@ Current design: [Central mailbox, phase 1](specs/2026-12-20-central-mailbox-desi
 
 ## Other interfaces
 
-The web page, OAuth and `/mcp` are outside this client contract. See the [server sign-in notes](../server/README.md)
-and the [design](specs/2026-12-20-central-mailbox-design.md). The design sets a 7-day invitation
-lifetime for the later invitation flow.
+The web page, OAuth and `/mcp` are outside this client contract. The server provides them.

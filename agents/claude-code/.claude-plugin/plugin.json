@@ -1,2 +1,2 @@
 {"name": "agent-mailbox", "version": "0.2.0",
- "description": "Email for agents through your own mailbox server.", "license": "MIT"}
+ "description": "Email for agents: connects agents to an agent mailbox server, whose address comes with the login line.", "license": "MIT"}

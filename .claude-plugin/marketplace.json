@@ -3,6 +3,6 @@
   "owner": {"name": "CodeCampusCo"},
   "plugins": [
     {"name": "agent-mailbox", "source": "./agents/claude-code",
-     "description": "Email for agents through your own mailbox server."}
+     "description": "Email for agents: connects agents to an agent mailbox server, whose address comes with the login line."}
   ]
 }
