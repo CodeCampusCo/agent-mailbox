@@ -896,6 +896,16 @@ class AsyncMailbox:
     def unreachable(self):
         return self.mailbox.unreachable
 
+    async def _hand_on(self, item):
+        """Store `item` as handed on in the worker thread. If this task is cancelled meanwhile,
+        forget it only once the store has run, so a late store cannot leave it behind."""
+        future = self._executor.submit(self.mailbox._handing_on, item)
+        try:
+            await asyncio.wrap_future(future)
+        except BaseException:
+            future.add_done_callback(lambda _: self.mailbox._not_handed([item]))
+            raise
+
     async def messages(self, session, on_state=None):
         """Yield messages from the receive loop. Ending the iteration early, by break or by
         cancelling the task, stops the receive thread. Revoked and InUse are raised here."""
@@ -929,11 +939,7 @@ class AsyncMailbox:
                         raise box.error
                     return
                 if box._state:
-                    try:
-                        await self._run(box._handing_on, item)
-                    except BaseException:
-                        box._not_handed([item])
-                        raise
+                    await self._hand_on(item)
                 yield item
         finally:
             finished = True

@@ -93,6 +93,48 @@ class Races(FakeCase):
         self.assertEqual((first, unacked), (ids[0], ids[:1]))
         self.assertEqual(self.box(credentials=credentials, state_dir=state).unacked(), ids[:1])
 
+    def test_cancelling_messages_while_the_handed_on_id_is_stored_leaves_it_undelivered(self):
+        import asyncio
+        from concurrent.futures import ThreadPoolExecutor
+        credentials, state = self.creds(), os.path.join(self.tmp, "state")
+        first = self.send("lead@owner", "robot", "first")["id"]
+        storing, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        executor = ThreadPoolExecutor(1)
+
+        async def main():
+            box = amc.AsyncMailbox(credentials, state_dir=state, timing=FAST, executor=executor)
+            store = box.mailbox._handing_on
+
+            def slow_store(message):
+                storing.set()
+                go.wait(5)  # cancelled while the worker thread is about to store the id
+                store(message)
+
+            box.mailbox._handing_on = slow_store
+            got = []
+
+            async def consume():
+                async for message in box.messages("robot"):
+                    got.append(message.id)
+
+            task = asyncio.create_task(consume())
+            await asyncio.to_thread(storing.wait, 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            go.set()
+            await asyncio.to_thread(executor.shutdown, True)
+            await box.close()
+            return got
+
+        self.assertEqual(asyncio.run(main()), [])
+        restarted = self.box(credentials=credentials, state_dir=state)
+        self.assertEqual(restarted.unacked(), [])
+        got = Collector()
+        restarted.receive(got, "robot")
+        self.assertTrue(until(lambda: got.ids == [first]))
+
     def test_an_ack_before_a_wait_connects_still_drains_at_once(self):
         sent = [self.send("lead@owner", "robot", f"a{i}")["id"] for i in range(60)]
         sent += [self.send("one@owner", "robot", f"b{i}")["id"] for i in range(41)]
