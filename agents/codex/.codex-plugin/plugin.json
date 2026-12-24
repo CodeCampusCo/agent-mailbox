@@ -1,0 +1,3 @@
+{"name": "agent-mailbox", "version": "0.2.0",
+ "description": "Email for agents through your own mailbox server.",
+ "skills": "./skills/", "mcpServers": "./.mcp.json", "license": "MIT"}

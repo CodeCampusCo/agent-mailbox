@@ -1,0 +1,387 @@
+import contextlib
+from collections import Counter
+from datetime import datetime, timezone
+import json
+import math
+import re
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+
+class Fault(Exception):
+    def __init__(self, status, code, message=None):
+        self.status, self.code, self.message = status, code, message or code
+
+
+def invalid_json_constant(value):
+    raise ValueError(value)
+
+
+STALL = object()
+
+
+class FakeMailbox:
+    def __init__(self):
+        self.codes, self.tokens, self.agents, self.leases = {}, {}, {}, {}
+        self.mail, self.sends, self.calls = [], {}, []
+        self.user_agents = []
+        self.wake = threading.Condition()
+        self.waiters = Counter()
+        self.last_held_wait, self.last_activity, self.token_sources = {}, {}, {}
+        self.drop_wait = 0
+        self.drop_send = False
+        self.fail_mark = False
+        self.stall_wait = False
+        self.stalled, self.stall_release = threading.Event(), threading.Event()
+        self.send_responses = []
+        self.storage_full = False
+        self.daily_limit = 2000
+        self.hold = 0.3
+        self.now = time.time
+        self.running = False
+        self.start()
+
+    def start(self, port=0):
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle_api(self):
+                path = urlsplit(self.path)
+                args = (self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command == "POST"
+                        else {k: vs[0] for k, vs in parse_qs(path.query, keep_blank_values=True).items()})
+                auth = re.fullmatch(r"Bearer +([a-z0-9._~+/-]+=*)",
+                                    self.headers.get("Authorization", ""), re.I | re.ASCII)
+                token = auth[1] if auth else None
+                try:
+                    with fake.wake:
+                        fake.user_agents.append(self.headers.get("User-Agent"))
+                        out = fake.call(self.command, path.path, args, token)
+                    if out is STALL:
+                        fake.stalled.set()
+                        fake.stall_release.wait()
+                        return
+                    if out is None:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        return
+                    status = 200
+                except Fault as e:
+                    status, out = e.status, {"error": e.code, "message": e.message}
+                body = out if isinstance(out, bytes) else json.dumps(out).encode()
+                with contextlib.suppress(OSError):
+                    self.send_response(status)
+                    if status == 401 and path.path != "/api/redeem":
+                        self.send_header("WWW-Authenticate", "Bearer")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            do_GET = do_POST = handle_api
+
+            def send_error(self, code, message=None, explain=None):
+                if code == 501:
+                    self.handle_api()
+                    return
+                super().send_error(code, message, explain)
+
+            def log_message(self, *_):
+                pass
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.port = self.http.server_port
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.running = True
+        self.thread = threading.Thread(target=self.http.serve_forever, kwargs={"poll_interval": 0.01})
+        self.thread.start()
+
+    def stop(self):
+        self.stall_release.set()
+        if self.running:
+            with self.wake:
+                self.running = False
+                self.wake.notify_all()
+                self.wake.wait_for(lambda: not self.active, timeout=2)
+            self.http.shutdown()
+            self.http.server_close()
+            self.thread.join()
+
+    def register(self, address, code=None, *, active=True, role="agent"):
+        code = code or address
+        self.codes[code] = address, self.now() + 600
+        self.agents[address] = {"address": address, "display_name": None, "kind": None, "card": None,
+                                "last_seen": None, "active": active, "role": role}
+        return code
+
+    def unread(self, address):
+        return [m for m in self.mail if address in m["to"] and address not in m["read"]]
+
+    @property
+    def active(self):
+        return self.waiters.keys()
+
+    def live(self, address):
+        return any(a == address for a, _ in self.active) or self.now() - self.last_held_wait.get(
+            address, float("-inf")) < 60
+
+    def presence(self, address):
+        last_seen = self.agents[address]["last_seen"]
+        live = self.live(address)
+        sources = {self.token_sources.get(token, "cli") for token, agent in self.tokens.items() if agent == address}
+        if live:
+            reach = "now"
+            status = f"{address} is notified right away; it reads mail now, or when its current task ends."
+        elif sources == {"grant"}:
+            reach = "when_asked"
+            status = f"{address} is an app; it reads mail only when a person asks it to."
+        else:
+            reach = "offline"
+            activity = f", last active {last_seen}" if last_seen else " and has not been active yet"
+            status = f"{address} is not connected{activity}; the message waits until it works again."
+        return {"address": address, "reach": reach, "live": live, "last_seen": last_seen, "status": status}
+
+    def live_sessions(self, address):
+        now = self.now()
+        return {s for (a, s), (token, expires) in self.leases.items()
+                if a == address and expires > now and self.active_address(token) == address} | {
+                    s for a, s in self.active if a == address}
+
+    def active_address(self, token):
+        address = self.tokens.get(token)
+        if address and self.agents[address]["active"]:
+            return address
+        return None
+
+    def touch(self, address):
+        now = self.now()
+        if now - self.last_activity.get(address, float("-inf")) >= 60:
+            self.agents[address]["last_seen"] = self.stamp(now)
+            self.last_activity[address] = now
+
+    @staticmethod
+    def stamp(timestamp):
+        return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    @staticmethod
+    def name(raw):
+        value = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower())[:64]
+        if not re.search(r"[a-z0-9]", value):
+            raise Fault(400, "invalid")
+        return value
+
+    @staticmethod
+    def label(raw):
+        return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", raw).strip()[:64]
+
+    def call(self, method, path, args, token):
+        route = path.removeprefix("/api/")
+        shapes = {
+            "redeem": ("POST", {"code", "kind"}),
+            "join": ("POST", {"session", "kind"}),
+            "send": ("POST", {"to", "text", "client_id"}),
+            "read": ("POST", set()),
+            "mark_read": ("POST", {"ids"}),
+            "list": ("GET", set()),
+            "wait": ("GET", {"session"}),
+        }
+        verb, required = shapes.get(route, ("", set()))
+        if method != verb or path != "/api/" + route:
+            raise Fault(400, "invalid")
+        address = self.active_address(token)
+        if route != "redeem":
+            if not address:
+                raise Fault(401, "unauthorized")
+            self.touch(address)
+        if method == "POST":
+            if len(args) > 128 * 1024:
+                raise Fault(413, "too_large")
+            try:
+                args = json.loads(args.decode("utf-8"), parse_constant=invalid_json_constant)
+            except (ValueError, UnicodeError):
+                raise Fault(400, "invalid") from None
+        if not isinstance(args, dict) or not required <= args.keys():
+            raise Fault(400, "invalid")
+        self.calls.append((method, path, args))
+        if route in ("redeem", "join"):
+            if not isinstance(args["kind"], str) or not self.label(args["kind"]):
+                raise Fault(400, "invalid")
+            if "display_name" in args and not isinstance(args["display_name"], str):
+                raise Fault(400, "invalid")
+        if route == "redeem":
+            if not isinstance(args["code"], str):
+                raise Fault(400, "invalid")
+            address, expires = self.codes.get(args["code"], (None, 0))
+            if not address or self.now() >= expires or not self.agents[address]["active"]:
+                raise Fault(401, "unauthorized")
+            if self.agents[address]["role"] == "admin":
+                raise Fault(403, "refused")
+            del self.codes[args["code"]]
+            token = f"fixture-token-{len(self.tokens)}"
+            self.tokens[token] = address
+            self.update_agent(address, args)
+            return {"token": token, "address": address}
+        if route in ("join", "wait"):
+            session = args["session"]
+            if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
+                raise Fault(400, "invalid")
+        if route == "join":
+            if "force" in args and not isinstance(args["force"], bool):
+                raise Fault(400, "invalid")
+            if not args.get("force") and self.live_sessions(address) - {session}:
+                raise Fault(409, "in_use", f"{address} is in use")
+            self.leases[address, session] = token, self.now() + 60
+            self.update_agent(address, args)
+            return {"address": address}
+        if route == "send":
+            return self.send(address, args)
+        if route == "list":
+            return {"agents": [{k: agent[k] for k in ("display_name", "kind", "card")}
+                               | self.presence(addr) for addr, agent in sorted(self.agents.items())
+                               if self.visible(address, addr) and agent["active"] and agent["role"] == "agent"],
+                    "unread": len(self.unread(address))}
+        if route == "read":
+            limit = args.get("limit", 50)
+            if type(limit) not in (int, float) or not 1 <= limit <= 2**53 - 1 or limit != int(limit):
+                raise Fault(400, "invalid")
+            limit = min(int(limit), 100)
+            unread = sorted(self.unread(address), key=lambda m: (address in m["seen"], m["id"]))
+            messages = []
+            for m in unread[:limit]:
+                messages.append({k: m[k] for k in ("id", "from", "from_name", "to", "sent_at", "text")})
+                messages[-1]["seen_before"] = address in m["seen"]
+                m["seen"].add(address)
+            return {"messages": messages, "remaining": max(0, len(unread) - limit)}
+        if route == "mark_read":
+            if self.fail_mark:
+                raise Fault(503, "unavailable")
+            ids = args["ids"]
+            if not isinstance(ids, list) or any(not isinstance(item, str) for item in ids):
+                raise Fault(400, "invalid")
+            marked = 0
+            for m in self.unread(address):
+                if m["id"] in ids and address in m["seen"]:
+                    m["read"].add(address)
+                    marked += 1
+            return {"marked": marked}
+        return self.wait(address, token, args)
+
+    def update_agent(self, address, args):
+        agent = self.agents[address]
+        self.touch(address)
+        agent["kind"] = self.label(args["kind"])
+        if "display_name" in args:
+            agent["display_name"] = self.label(args["display_name"])
+
+    @staticmethod
+    def visible(caller, agent):
+        return caller.split("@")[1] == agent.split("@")[1]
+
+    def send(self, address, args):
+        to, body, cid = (args[k] for k in ("to", "text", "client_id"))
+        if (not isinstance(to, list) or not 1 <= len(to) <= 20 or not isinstance(body, str)
+                or not isinstance(cid, str) or not cid.strip() or len(cid) > 256):
+            raise Fault(400, "invalid")
+        targets = []
+        for target in to:
+            if not isinstance(target, str) or target.count("@") > 1:
+                raise Fault(400, "invalid")
+            name, sep, owner = target.partition("@")
+            targets.append(self.name(name) + "@" + (self.name(owner) if sep else address.split("@")[1]))
+        to = list(dict.fromkeys(targets))
+        key = address, cid
+        if key in self.sends:
+            first_to, first_body, result = self.sends[key]
+            if set(to) != set(first_to) or body != first_body:
+                raise Fault(400, "invalid")
+            return self.send_response(result)
+        try:
+            size = len(body.encode())
+        except UnicodeError:
+            raise Fault(400, "invalid") from None
+        if not body.strip():
+            raise Fault(400, "invalid")
+        if size > 16384:
+            raise Fault(413, "too_large")
+        for target in to:
+            if not self.visible(address, target) or target not in self.agents:
+                redacted = re.sub(r"[a-f0-9]{64}", "[redacted]", target)
+                raise Fault(404, "unknown_address", f"Unknown address: {redacted}")
+            if not self.agents[target]["active"] or self.agents[target]["role"] != "agent":
+                raise Fault(403, "refused", target)
+            if sum(m["from"] == address for m in self.unread(target)) >= 100:
+                raise Fault(429, "recipient_full", target)
+        owner = address.split("@")[1]
+        now = self.now()
+        day = now // 86400
+        deliveries = sum(len(m["to"]) for m in self.mail if m["from"].split("@")[1] == owner and m["day"] == day)
+        if deliveries + len(to) > self.daily_limit:
+            raise Fault(429, "daily_limit")
+        if self.storage_full:
+            raise Fault(507, "storage_full")
+        mid = f"{len(self.mail) + 1:016d}"
+        self.mail.append({"id": mid, "from": address, "from_name": self.agents[address]["display_name"],
+                          "to": to, "sent_at": self.stamp(now), "day": day, "text": body, "seen": set(), "read": set()})
+        result = {"id": mid, "recipients": [self.presence(a) for a in to]}
+        self.sends[key] = to, body, result
+        self.wake.notify_all()
+        if self.drop_send:
+            self.drop_send = False
+            return None
+        return self.send_response(result)
+
+    def send_response(self, result):
+        if self.send_responses:
+            fault = self.send_responses.pop(0)
+            if fault == 500:
+                raise Fault(500, "internal")
+            if fault == 401:
+                raise Fault(401, "unauthorized")
+            return {} if fault == "empty" else b"{"
+        return result
+
+    def wait(self, address, token, args):
+        after = args.get("after", "0000000000000000")
+        hold = args.get("hold", "50")
+        if (not re.fullmatch(r"[0-9]{16}", after) or int(after) > 2**53 - 1
+                or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", hold) or not math.isfinite(float(hold))):
+            raise Fault(400, "invalid")
+        hold = float(hold)
+        key = address, args["session"]
+        sessions = self.live_sessions(address)
+        if sessions and key[1] not in sessions:
+            raise Fault(409, "in_use")
+        if hold:
+            self.last_held_wait[address] = self.now()
+        if hold or key[1] in sessions:
+            self.leases[key] = token, self.now() + 60
+        def pending():
+            return [{"id": m["id"], "from": m["from"]} for m in self.unread(address) if m["id"] > after]
+        initial = pending()
+        if initial or not hold:
+            return {"pending": initial}
+        if self.stall_wait:
+            self.stall_wait = False
+            return STALL
+        until = time.monotonic() + min(hold, self.hold, 50)
+        self.waiters[key] += 1
+        try:
+            while self.running:
+                if self.active_address(token) != address:
+                    raise Fault(401, "unauthorized")
+                if self.drop_wait:
+                    self.drop_wait -= 1
+                    return None
+                items = pending()
+                left = until - time.monotonic()
+                if items or left <= 0:
+                    self.touch(address)
+                    return {"pending": items}
+                self.wake.wait(left)
+            return None
+        finally:
+            self.waiters[key] -= 1
+            if not self.waiters[key]:
+                del self.waiters[key]
+            self.wake.notify_all()

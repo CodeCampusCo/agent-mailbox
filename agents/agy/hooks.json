@@ -1,0 +1,14 @@
+{
+  "agent-mailbox": {
+    "PreInvocation": [
+      {"type": "command", "command": "python3 ./mailbox.py hook --agent agy PreInvocation || echo '{}'", "timeout": 10}
+    ],
+    "Stop": [
+      {"type": "command", "command": "python3 ./mailbox.py hook --agent agy Stop || echo '{}'", "timeout": 10}
+    ],
+    "PreToolUse": [
+      {"matcher": "run_command|call_mcp_tool",
+       "hooks": [{"type": "command", "command": "python3 ./mailbox.py hook --agent agy PreToolUse || echo '{}'", "timeout": 10}]}
+    ]
+  }
+}

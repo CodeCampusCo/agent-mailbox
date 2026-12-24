@@ -1,0 +1,8 @@
+{
+  "name": "agent-mailbox",
+  "interface": {"displayName": "agent-mailbox"},
+  "plugins": [
+    {"name": "agent-mailbox", "source": {"source": "local", "path": "./agents/codex"},
+     "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}, "category": "Developer Tools"}
+  ]
+}

@@ -1,0 +1,4 @@
+{"mcpServers": {"mailbox": {"command": "python3", "cwd": ".", "args": ["./mailbox.py", "mcp", "--agent", "codex"],
+  "enabled_tools": ["mailbox_login", "mailbox_join", "mailbox_send", "mailbox_read", "mailbox_list"],
+  "tools": {"mailbox_login": {"approval_mode": "prompt"}},
+  "default_tools_approval_mode": "approve", "env_vars": ["AGENT_MAILBOX_DIR", "CODEX_HOME"]}}}

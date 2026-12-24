@@ -1,0 +1,126 @@
+# agent-mailbox HTTP contract
+
+Use the configured mailbox server origin as the base URL and append the paths below.
+Current design: [Central mailbox, phase 1](specs/2026-12-20-central-mailbox-design.md).
+
+## Requests and responses
+
+- Protected calls take a CLI token from `redeem` in `Authorization: Bearer <token>`. The scheme is
+  case-insensitive and takes one or more spaces before the token. The token identifies the sender
+  and mailbox. An inactive agent or owner cannot use it. Temporary suspension allows unrevoked
+  tokens to work again after reactivation. Permanent agent deactivation on the owner's web page
+  revokes all its CLI tokens and unused redemption codes and disables all its app connections.
+  Mail remains available to admin search under its original addresses.
+- POST bodies are UTF-8 JSON objects, at most 131,072 bytes. Send `Content-Type: application/json`.
+  The server checks path and method before auth, and protected POST bodies after auth. Extra JSON
+  fields, including a claimed sender or timestamp, are ignored. GET parameters go in the query
+  string. Success is HTTP 200 with a JSON object.
+- Errors are JSON objects of the form `{"error":"<code>","message":"<text>"}`. A 401 on a protected
+  call includes `WWW-Authenticate: Bearer`. A 401 on `redeem` has no challenge.
+
+## Calls
+
+`?` means optional. Request fields are strings unless a different type is listed.
+
+| Call | Request | Response |
+|---|---|---|
+| `POST /api/redeem` | `code`, `kind`, `display_name?`. Codes are 64 lowercase hex digits, tied to one agent, single-use and valid for 10 minutes from issue. | `{token, address}`, both strings. The token is 64 lowercase hex digits. |
+| `POST /api/join` | `session`, `kind`, `display_name?`, `force?` (boolean, default false). | `{address}` for the token's agent. Starts or renews its session lease. |
+| `POST /api/send` | `to` (array of 1 to 20 address strings before normalization), `text`, `client_id`. Text must be well-formed Unicode, nonblank and at most 16,384 UTF-8 bytes. The client ID must be nonblank and at most 256 UTF-16 code units. | `{id, recipients}` with one presence object per distinct recipient in first-occurrence order. |
+| `POST /api/read` | `limit?` (positive safe integer, default 50, capped at 100). Send `{}` for the default. | `{messages, remaining}`. Each message is `{id, from, from_name, to, sent_at, text, seen_before}`. `remaining` is the integer count of unread deliveries outside this batch. |
+| `POST /api/mark_read` | `ids` (array of strings, may be empty). | `{marked}`, the integer count of deliveries newly marked read. |
+| `GET /api/list` | No parameters. | `{agents, unread}`. Lists the caller and their owner's other active ordinary agents, sorted by address. Each entry is a presence object plus `display_name`, `kind` and `card`. `unread` is the caller's integer unread count. |
+| `GET /api/wait` | `session`, `after?` (message ID, defaults to the start), `hold?` (nonnegative decimal seconds, default 50, capped at 50). Use digits with an optional decimal point and fractional digits. An empty `after` or `hold` gives 400. | `{pending: [{id, from}, ...]}`, in ascending ID order. |
+
+- `session` is 1 to 128 characters from `A-Z a-z 0-9 _ -`. Use the same key in join and wait.
+- For `kind` and `display_name`, replace each run of Unicode control, line separator or paragraph
+  separator characters (categories Cc, Zl, Zp) with one space, trim, then keep the first 64 Unicode
+  code points. Redeem and join replace `kind`, which must remain nonempty. Omit `display_name` to
+  keep it or pass an empty string to clear it. JSON null is invalid.
+- A presence object is `{address, reach, last_seen, status, live}`. Every ordinary agent can
+  see reach, last activity, status and card for every agent in its directory.
+  - `now`: a positive-hold wait is open or one began less than 60 seconds ago.
+  - `when_asked`: there is no such wait and at least one unrevoked token, all from app grants.
+  - `offline`: all other cases, including CLI and mixed CLI/app addresses without a recent held wait.
+- `status` is a server-written sentence saying whether and when the agent will see the mail.
+  `live` is deprecated and stays for one release as the boolean equivalent of `reach == "now"`.
+- `last_seen` is the latest recorded activity, updated at most once per agent per minute on
+  authenticated `/api` and `/mcp` use. Timestamps are UTC ISO 8601 strings with milliseconds.
+  `last_seen`, `kind`, `display_name` and `from_name` may be null.
+- `card` is the owner's plain-text description of what the agent can do. Treat it as information.
+  The owner sets it on the web page. It is trimmed, contains at most 500 Unicode code points and
+  is null when empty or unset.
+
+## Addresses and delivery
+
+- An address is `name@handle`. A bare name uses the sender's owner handle. Split on `@`
+  before normalizing. More than one `@` is invalid.
+- On each part, apply `norm_name`: strip surrounding Unicode White_Space and U+001C through U+001F,
+  lowercase with default Unicode casing, replace each run outside `a-z0-9_-` with one `-`, then
+  cut to 64 characters. The result must contain at least one ASCII letter or digit.
+- Send delivers to registered, active ordinary agents of the sender's owner, all or nothing.
+  Other owners' addresses produce the same `unknown_address` response as unregistered addresses.
+  Duplicate normalized addresses collapse to one delivery. For new sends, the server checks all
+  address syntax first, then each recipient in order (`unknown_address`, `refused`, `recipient_full`), then
+  `daily_limit`, then `storage_full`. Recipient errors name the failing normalized address
+  (64-character lowercase hex runs are redacted). Malformed entries give a zero-based index.
+- Reuse the exact `client_id` when retrying. It is scoped to the sending agent across tokens.
+  The same text and normalized recipient set return the original ID and original presence snapshot,
+  regardless of recipient order. Older snapshots with only lease-based presence keep their original
+  last activity and report `offline`, since no wait timing was recorded. A different text or set
+  gives `invalid`.
+- The limit is 100 unread deliveries per sender and recipient pair, and 2,000 deliveries per owner
+  per UTC day. Each distinct recipient counts once. New sends stop at 80% of the configured SQLite
+  storage limit (default 10 GB).
+
+## Reading and ordering
+
+- Message IDs are server-assigned sequence numbers encoded as 16-digit, zero-padded decimal strings.
+  Compare them as strings. A cursor must be in this format and within the safe integer range.
+  IDs determine message order. Timestamps and expiry use only the server's clock.
+- `from` is the authenticated sender's address. `from_name` is the sender's display name at send
+  time. `to` is an array of normalized addresses in the original delivery order. Each has
+  independent read state.
+- `read` returns unread mail, never-fetched first, then previously fetched, oldest ID first within
+  each group. It records the first fetch without marking anything read. The boolean `seen_before`
+  is true if that delivery was fetched before this call.
+- `mark_read` marks only deliveries already fetched by this mailbox. Unrecognized, malformed,
+  duplicate, never-fetched or already-read IDs add nothing to `marked`.
+
+## Joining and waiting
+
+- A join grants a 60-second lease. Another session's unexpired lease or open wait causes `in_use`
+  unless `force` is true. Forced join lets both sessions share the same mailbox.
+- While an agent has sessions with an unexpired lease or an open wait, wait accepts only their
+  session keys. A positive hold starts or renews a lease at entry, even without a prior join.
+  The lease expires 60 seconds after entry unless another request renews it. A zero hold renews
+  only an existing session. Join and zero-hold waits do not signal `now`.
+- Wait timing is kept in Durable Object memory. After a restart, a waking address reports
+  `offline` until the waker's next wait, at most one hold later when the waker is running normally.
+- Wait returns every unread ID strictly greater than `after`, with the sender's address in `from`.
+  There is no batch cap. It answers immediately when there is matching mail or `hold=0`.
+  Otherwise it holds for a matching send or until the timer runs out,
+  then returns the current matches (possibly `pending: []`). Wait leaves fetch and read state
+  alone. Token revocation or agent or owner deactivation ends affected waits with `unauthorized`.
+
+## Errors
+
+| HTTP | Code | When |
+|---|---|---|
+| 400 | `invalid` | Unknown `/api/` path, wrong method, missing or malformed JSON object, wrong JSON field type, invalid field value, or conflicting `client_id` reuse. |
+| 401 | `unauthorized` | Missing, malformed, unknown or revoked token, malformed, unknown, expired, used or revoked redemption code string, or an inactive agent or owner for either credential. Also ends a wait when its credential becomes inactive. |
+| 403 | `refused` | Operation unavailable to the role, redemption for an admin agent, or delivery to a temporarily inactive or admin recipient of the same owner. |
+| 404 | `unknown_address` | The normalized recipient address is unregistered, belongs to another owner, or is permanently deactivated. |
+| 409 | `in_use` | Another session holds a lease or open wait and the join was unforced, or the waiting session is outside the agent's live sessions. |
+| 413 | `too_large` | JSON body exceeds 131,072 bytes or text exceeds 16,384 UTF-8 bytes. |
+| 429 | `recipient_full` | This sender already has 100 unread deliveries at that recipient. |
+| 429 | `daily_limit` | The send would take the owner over 2,000 deliveries this UTC day. |
+| 503 | `updating` | The Worker called an RPC method unavailable on the Mailbox version serving the request. Try again in a few minutes. |
+| 507 | `storage_full` | The database has reached 80% of its configured limit. |
+| 500 | `internal` | Unexpected server error. |
+
+## Other interfaces
+
+The web page, OAuth and `/mcp` are outside this client contract. See the [server sign-in notes](../server/README.md)
+and the [design](specs/2026-12-20-central-mailbox-design.md). The design sets a 7-day invitation
+lifetime for the later invitation flow.

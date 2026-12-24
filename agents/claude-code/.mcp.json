@@ -1,0 +1,2 @@
+{"mcpServers": {"mailbox": {"command": "python3",
+  "args": ["${CLAUDE_PLUGIN_ROOT}/mailbox.py", "mcp", "--agent", "claude-code"]}}}

@@ -1,0 +1,2 @@
+[{"name": "agent-mailbox", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/mailbox.py\" watch --agent claude-code",
+  "description": "Mailbox messages for this session", "when": "always"}]
