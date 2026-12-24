@@ -1,9 +1,26 @@
 """What close() and stop() end: calls after close, retries, connects and the worker threads."""
 import asyncio
 import os
+import threading
+import time
 import unittest
+from unittest import mock
 
-from support import FakeCase, amc
+from support import FAST, FakeCase, Silent, amc, until
+
+
+def in_thread(call):
+    """Run call() on a daemon thread; the returned dict gets "result" or "error"."""
+    out = {}
+
+    def run():
+        try:
+            out["result"] = call()
+        except BaseException as error:
+            out["error"] = error
+    out["thread"] = threading.Thread(target=run, daemon=True)
+    out["thread"].start()
+    return out
 
 
 class AfterClose(FakeCase):
@@ -37,6 +54,99 @@ class AfterClose(FakeCase):
                     pass
             self.assertEqual(len(self.fake.calls), calls)
         asyncio.run(main())
+
+
+
+class Retries(FakeCase):
+    def silent_box(self, **kwargs):
+        silent = Silent()
+        self.addCleanup(silent.close)
+        timing = amc.Timing(**{**FAST.__dict__, "request_timeout": 1, "offline_base": 0.05, "offline_cap": 0.05})
+        box = amc.Mailbox(amc.Credentials(silent.url(), "robot@owner", "token"), timing=timing, **kwargs)
+        self.addCleanup(box.close)
+        return silent, box
+
+    def test_close_ends_an_ack_on_a_hanging_server_and_no_request_leaves_after_it(self):
+        silent, box = self.silent_box()
+        ack = in_thread(lambda: box.ack(["0" * 15 + "1"]))
+        self.assertTrue(until(lambda: silent.count == 1))
+        started = time.monotonic()
+        box.close()
+        ack["thread"].join(2)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertIsInstance(ack.get("error"), amc.Closed)
+        time.sleep(1.5)  # past the old request timeout and backoff: the retry would be out by now
+        self.assertEqual(silent.count, 1)
+
+    def test_close_ends_a_send_on_a_hanging_server_and_keeps_its_outbox_entry(self):
+        state = os.path.join(self.tmp, "state")
+        silent, box = self.silent_box(state_dir=state)
+        send = in_thread(lambda: box.send("lead", "hi", client_id="kept"))
+        self.assertTrue(until(lambda: silent.count == 1))
+        started = time.monotonic()
+        box.close()
+        send["thread"].join(2)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertIsInstance(send.get("error"), amc.Closed)
+        self.assertEqual(send["error"].client_id, "kept")
+        self.assertEqual(len(os.listdir(os.path.join(state, "outbox"))), 1)
+        time.sleep(1.5)
+        self.assertEqual(silent.count, 1)
+
+    def backing_off(self):
+        """Patch the network backoff to 30 s; the returned event is set once one has begun."""
+        begun = threading.Event()
+
+        def delay(timing, failures, rand=None):
+            begun.set()
+            return 30
+        patch = mock.patch.object(amc.Timing, "offline_delay", delay)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return begun
+
+    def test_stop_ends_an_ack_backoff_with_its_offline_and_later_calls_retry_again(self):
+        box = self.box()
+        self.fake.fail_mark = True  # 503 unavailable: Offline
+        begun = self.backing_off()
+        ack = in_thread(lambda: box.ack(["0" * 15 + "1"]))
+        self.assertTrue(begun.wait(5))
+        box.stop()
+        ack["thread"].join(2)
+        self.assertFalse(ack["thread"].is_alive())
+        self.assertIsInstance(ack.get("error"), amc.Offline)
+        self.assertEqual(self.calls("mark_read"), 1)
+        self.fake.fail_mark = False
+        self.assertEqual(box.ack(["0" * 15 + "1"]), 0)  # a call after stop() still works
+
+    def test_close_ends_a_send_backoff_with_closed(self):
+        box = self.box()
+        self.fake.send_responses = [500] * 5
+        begun = self.backing_off()
+        send = in_thread(lambda: box.send("lead", "hi", client_id="kept"))
+        self.assertTrue(begun.wait(5))
+        box.close()
+        send["thread"].join(2)
+        self.assertIsInstance(send.get("error"), amc.Closed)
+        self.assertEqual(send["error"].client_id, "kept")
+        self.assertEqual(self.calls("send"), 1)
+
+    def test_async_close_ends_an_ack_on_a_hanging_server(self):
+        silent = Silent()
+        self.addCleanup(silent.close)
+        timing = amc.Timing(**{**FAST.__dict__, "request_timeout": 1})
+        box = amc.AsyncMailbox(amc.Credentials(silent.url(), "robot@owner", "token"), timing=timing)
+
+        async def main():
+            ack = asyncio.ensure_future(box.ack(["0" * 15 + "1"]))
+            while silent.count < 1:
+                await asyncio.sleep(0.01)
+            await box.close()
+            with self.assertRaises(amc.Closed):
+                await asyncio.wait_for(ack, 0.5)
+        asyncio.run(main())
+        time.sleep(1.5)
+        self.assertEqual(silent.count, 1)
 
 
 if __name__ == "__main__":

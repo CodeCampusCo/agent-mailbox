@@ -98,6 +98,10 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
   `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the same without waiting.
 - `close()` is final: after it, every call that would make a request (`send`, `list`, `read`,
   `ack`, `resend_outbox`, `receive`) raises `Closed`. After `stop()` you may call `receive` again.
+- A call under way in another thread ends too. `close()` shuts down its socket and the call raises
+  `Closed` without another attempt; a send keeps its outbox entry and `.client_id`. `stop()` lets a
+  request already sent finish, but a send or ack retrying `Offline` makes no further attempt and
+  raises that `Offline`.
 
 Delivery is at least once: a restart hands on again everything not acked, with `seen_before`
 true. Make handlers idempotent, keyed on `message.id`.

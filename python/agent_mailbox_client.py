@@ -515,6 +515,8 @@ class Mailbox:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._conn = None
+        self._calls = set()  # connections of calls other than the receive loop's, for close()
+        self._halt = threading.Event()  # set by stop() and close() to end the backoffs under way
         self._closed = False
         self._interrupted = False
         self._error = None
@@ -541,22 +543,45 @@ class Mailbox:
     def _call(self, method, route, *, track=None, **kwargs):
         self._check_open()
         return self._http.call(method, route, token=self.credentials.token, secrets=(self.credentials.token,),
-                               timeout=kwargs.pop("timeout", self.timing.request_timeout), track=track, **kwargs)
+                               timeout=kwargs.pop("timeout", self.timing.request_timeout),
+                               track=track or self._tracker(), **kwargs)
+
+    def _tracker(self):
+        """A track() for one call outside the receive loop: close() shuts its socket down, and
+        it raises Closed once close() has run, so no request leaves after it."""
+        held = []
+
+        def track(conn):
+            with self._lock:
+                if held:
+                    self._calls.discard(held.pop())
+                if conn is not None:
+                    self._check_open()
+                    self._calls.add(conn)
+                    held.append(conn)
+        return track
 
     def _retrying(self, attempt, stop=None):
         """Retry Offline. With `stop` (the receive loop's), a backoff ends with _Stopped as soon as
-        it is set, so close() does not leave the thread asleep."""
+        it is set, so close() does not leave the thread asleep. Otherwise stop() and close() end
+        a backoff: stop() with the last Offline, close() with Closed."""
+        with self._lock:
+            self._check_open()
+            halt = self._halt
         failures = 0
         while True:
             try:
                 return attempt()
             except Offline:
+                self._check_open()
                 failures += 1
                 if failures >= self.timing.send_attempts:
                     raise
                 delay = self.timing.offline_delay(failures)
                 if stop is None:
-                    time.sleep(delay)
+                    if halt.wait(delay):
+                        self._check_open()
+                        raise
                 elif stop.wait(delay):
                     raise _Stopped
 
@@ -738,12 +763,18 @@ class Mailbox:
         return stop
 
     def stop(self):
-        """Stop the receive loop without waiting: set the flag and shut down an in-flight wait."""
+        """Stop the receive loop without waiting: set the flag and shut down an in-flight wait.
+        A send or ack retrying Offline makes no further attempt: it raises that Offline."""
         self._stop.set()
         self._wake.set()
         with self._lock:
             conn = self._conn
+            halt, self._halt = self._halt, threading.Event()  # calls made after stop() retry again
+            calls = list(self._calls) if self._closed else []
+        halt.set()
         _shutdown(conn)
+        for conn in calls:
+            _shutdown(conn)
 
     def close(self):
         """Stop the receive loop from any thread and wait up to Timing.close_timeout for it.

@@ -1,4 +1,6 @@
+import contextlib
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -25,6 +27,41 @@ def until(pred, seconds=5):
             return True
         time.sleep(0.01)
     return bool(pred())
+
+
+class Silent:
+    """A TCP listener that accepts every connection and never answers: a hanging server."""
+
+    def __init__(self):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.accepted, self.lock = [], threading.Lock()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            with self.lock:
+                self.accepted.append(conn)
+
+    @property
+    def count(self):
+        with self.lock:
+            return len(self.accepted)
+
+    def url(self, scheme="http"):
+        return f"{scheme}://127.0.0.1:{self.port}"
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.listener.shutdown(socket.SHUT_RDWR)
+        self.listener.close()
+        with self.lock:
+            for conn in self.accepted:
+                conn.close()
 
 
 class Collector:
