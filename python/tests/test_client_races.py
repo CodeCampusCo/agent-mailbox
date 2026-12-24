@@ -264,6 +264,32 @@ class Races(FakeCase):
         go_on.set()
         self.assertTrue(until(lambda: newest in got.ids, 3))
 
+    def test_a_drain_request_while_a_wait_is_tracked_ends_that_wait(self):
+        self.fake.hold = 5
+        box = self.box()
+        lock, armed, fired = box._lock, threading.Event(), threading.Event()
+
+        class Lock:
+            """box._lock that asks for a drain, as an ack would, at the first release in the
+            receive thread once a wait is about to connect."""
+
+            def __enter__(self):
+                lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+                if armed.is_set() and threading.current_thread().name == "agent-mailbox-receive":
+                    armed.clear()
+                    box._request_drain()
+                    fired.set()
+
+        box._lock = Lock()
+        hook_calls(box, before=lambda route: route == "wait" and armed.set())
+        box.receive(Collector(), "robot")
+        self.assertTrue(fired.wait(5))
+        reads = self.calls("read")
+        self.assertTrue(until(lambda: self.calls("read") > reads, 2))  # not after the 5 s hold
+
     def close_during(self, route, state_dir=None):
         timing = amc.Timing(**{**FAST.__dict__, "close_timeout": 0.2})
         box = self.box(timing=timing, state_dir=state_dir)

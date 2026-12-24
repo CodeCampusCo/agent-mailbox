@@ -697,17 +697,18 @@ class Mailbox:
             raise self._error
         return True
 
-    def _track(self, conn):
+    def _track(self, conn, interruptible=False):
         with self._lock:
             if conn is not None and self._stop.is_set():
                 raise _Stopped
+            if conn is not None and interruptible and self._interrupted:
+                raise _Interrupted
             self._conn = conn
 
     def _track_wait(self, conn):
-        with self._lock:
-            if conn is not None and self._interrupted:
-                raise _Interrupted
-        self._track(conn)
+        """Like _track, and raise _Interrupted if an ack asked for a drain. One critical section,
+        so an ack cannot land between the check and the tracking and miss the socket."""
+        self._track(conn, interruptible=True)
 
     def _request_drain(self):
         with self._lock:
