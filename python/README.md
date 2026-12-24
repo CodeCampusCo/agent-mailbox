@@ -107,7 +107,8 @@ true. Make handlers idempotent, keyed on `message.id`.
 - Ids handed on are stored until their ack succeeds. After a restart they are not handed on again;
   `box.unacked()` lists them so you can ack them.
 - Each send is written to an outbox before its first request and removed on success or a definite
-  refusal. The receive loop resends what is left on start; `box.resend_outbox()` does it on demand.
+  refusal. A 408, 429 or 507 may pass later, so it keeps the entry. The receive loop resends what is
+  left on start; `box.resend_outbox()` does it on demand.
 
 ### More than 100 fetched, unread messages
 
@@ -165,7 +166,10 @@ All are subclasses of `MailboxError`, with `.status` (HTTP) and `.code` (the ser
 | `Invalid` | 400, or a request the client refuses to send | fix the request |
 | `Refused` | 403, 404, 413, 429, 507 | read `.code` (`unknown_address`, `recipient_full`, ...) |
 
-A failed send's `Offline`, `Updating` or `Revoked` carries `.client_id`, so you can retry it once.
+A failed send's `Offline`, `Updating` or `Revoked`, or its `Refused` with status 408, 429 or 507,
+carries `.client_id`, so you can retry it once. In the receive loop, a 408 or 429 (from a proxy, say)
+backs off as `Offline` does instead of ending the loop. `ack()` sends a long list of ids in chunks
+below the server's body limit.
 
 ## Timing
 
