@@ -94,7 +94,8 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
   are done with a message. One process never hands on a message twice.
 - `on_state` is called with `"ok"`, `"offline"` or `"updating"` on each change, so a screen can
   say "cannot reach the mailbox". The loop retries by itself.
-- `close()` stops the loop from any thread, also during a held wait, and waits up to
+- `close()` stops the loop from any thread, also during a held wait, a TCP connect or a TLS
+  handshake, and waits up to
   `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the same without waiting.
 - `close()` is final: after it, every call that would make a request (`send`, `list`, `read`,
   `ack`, `resend_outbox`, `receive`) raises `Closed`. After `stop()` you may call `receive` again.

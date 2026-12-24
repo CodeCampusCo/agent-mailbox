@@ -1,6 +1,8 @@
 """What close() and stop() end: calls after close, retries, connects and the worker threads."""
 import asyncio
 import os
+import socket
+import sys
 import threading
 import time
 import unittest
@@ -146,6 +148,56 @@ class Retries(FakeCase):
                 await asyncio.wait_for(ack, 0.5)
         asyncio.run(main())
         time.sleep(1.5)
+        self.assertEqual(silent.count, 1)
+
+
+
+class Connecting(FakeCase):
+    TIMING = amc.Timing(**{**FAST.__dict__, "request_timeout": 5, "close_timeout": 2})
+
+    def receive_until_closed(self, url, connecting):
+        """Start a receive loop at `url`, wait for connecting(), close, and return how long the
+        receive thread lived after close() began."""
+        box = amc.Mailbox(amc.Credentials(url, "robot@owner", "token"), timing=self.TIMING)
+        self.addCleanup(box.close)
+        box.receive(lambda m: None, "robot")
+        self.assertTrue(until(connecting))
+        started = time.monotonic()
+        box.close()
+        box._thread.join(5)
+        return time.monotonic() - started
+
+    def test_close_during_a_tls_handshake_that_never_answers_ends_the_receive_thread(self):
+        silent = Silent()
+        self.addCleanup(silent.close)
+        self.assertLess(self.receive_until_closed(silent.url("https"), lambda: silent.count == 1), 0.5)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a full listen backlog drops SYNs on Linux")
+    def test_close_during_a_tcp_connect_that_never_answers_ends_the_receive_thread(self):
+        listener = socket.create_server(("127.0.0.1", 0), backlog=0)
+        self.addCleanup(listener.close)
+        filler = socket.create_connection(listener.getsockname(), timeout=1)  # fills the backlog
+        self.addCleanup(filler.close)
+        probe = socket.socket()
+        self.addCleanup(probe.close)
+        probe.settimeout(0.3)
+        with self.assertRaises(TimeoutError):  # a new connect now hangs, unanswered
+            probe.connect(listener.getsockname())
+        began = time.monotonic()
+        url = "http://127.0.0.1:%d" % listener.getsockname()[1]
+        self.assertLess(self.receive_until_closed(url, lambda: time.monotonic() - began > 0.6), 0.5)
+
+    def test_close_during_a_tls_handshake_ends_an_ack_with_closed(self):
+        silent = Silent()
+        self.addCleanup(silent.close)
+        box = amc.Mailbox(amc.Credentials(silent.url("https"), "robot@owner", "token"), timing=self.TIMING)
+        ack = in_thread(lambda: box.ack(["0" * 15 + "1"]))
+        self.assertTrue(until(lambda: silent.count == 1))
+        started = time.monotonic()
+        box.close()
+        ack["thread"].join(5)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertIsInstance(ack.get("error"), amc.Closed)
         self.assertEqual(silent.count, 1)
 
 

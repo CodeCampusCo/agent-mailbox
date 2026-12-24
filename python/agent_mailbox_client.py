@@ -164,6 +164,57 @@ class _Interrupted(Exception):
     """An ack asked for a drain before a wait got its socket."""
 
 
+class _Connect:
+    """connect() for both connection classes. Each socket is on self.sock before it blocks, in the
+    TCP connect and in the TLS handshake, so _shutdown() from another thread ends either one. Name
+    resolution comes first and cannot be ended."""
+
+    tls = None
+    stopped = False  # set by _shutdown() before it reads self.sock
+
+    def _check(self):
+        if self.stopped:
+            raise ConnectionAbortedError("the request was stopped")
+
+    def connect(self):
+        sys.audit("http.client.connect", self, self.host, self.port)
+        error = OSError("the mailbox server's name has no address")
+        for family, kind, proto, _, address in socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM):
+            sock = socket.socket(family, kind, proto)
+            self.sock = sock
+            try:
+                self._check()
+                sock.settimeout(self.timeout)
+                sock.connect(address)
+                break
+            except OSError as failure:
+                self.sock = None
+                sock.close()
+                if self.stopped:
+                    raise
+                error = failure
+        else:
+            raise error
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._check()
+        if self.tls is not None:
+            sock = self.tls.wrap_socket(sock, server_hostname=self.host, do_handshake_on_connect=False)
+            self.sock = sock
+            self._check()  # a _shutdown() that met the socket wrap_socket detached is seen here
+            sock.do_handshake()
+
+
+class _HttpConnection(_Connect, http.client.HTTPConnection):
+    pass
+
+
+class _HttpsConnection(_Connect, http.client.HTTPSConnection):
+    def __init__(self, host, port, *, timeout, context):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self.tls = context
+
+
 class _Http:
     """One connection per request; http.client never follows redirects."""
 
@@ -176,15 +227,15 @@ class _Http:
 
     def connection(self, timeout):
         if self.https:
-            return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self.context)
-        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            return _HttpsConnection(self.host, self.port, timeout=timeout, context=self.context)
+        return _HttpConnection(self.host, self.port, timeout=timeout)
 
     def call(self, method, route, *, token=None, body=None, query=None, timeout=10, read_timeout=None,
              secrets=(), track=None):
         """Make one request and return the JSON object, or raise a MailboxError.
 
-        `track(conn)` registers the connected socket so another thread can shut it down; it raises
-        _Stopped if the caller has stopped.
+        `track(conn)` registers the connection before it connects, so another thread can shut it
+        down in the connect, the TLS handshake or later; it raises _Stopped if the caller has stopped.
         """
         path = "/api/" + route + ("?" + urlencode(query) if query else "")
         headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
@@ -197,9 +248,9 @@ class _Http:
         conn = self.connection(timeout)
         try:
             try:
-                conn.connect()
                 if track:
                     track(conn)
+                conn.connect()
                 if read_timeout is not None:
                     conn.sock.settimeout(read_timeout)
                 conn.request(method, path, body=data, headers=headers)
@@ -1000,7 +1051,10 @@ def _shutdown(conn):
 
     ssl.SSLSocket.shutdown() drops its SSL object before the syscall, and a send() racing it
     then writes plaintext, the token included. socket.socket.shutdown() keeps the SSL object:
-    a racing send stays encrypted and fails on the shut socket."""
+    a racing send stays encrypted and fails on the shut socket. A connection still connecting is
+    marked first, so its connect() stops at its next step if the socket was not yet there."""
+    if isinstance(conn, _Connect):
+        conn.stopped = True
     sock = getattr(conn, "sock", None)
     if sock is not None:
         with contextlib.suppress(OSError):
