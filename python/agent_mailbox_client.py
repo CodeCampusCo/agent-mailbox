@@ -1057,7 +1057,15 @@ class AsyncMailbox:
             box._not_handed(left)
 
     async def close(self):
-        self.mailbox.stop()
+        """Stop the receive loop and wait up to Timing.close_timeout for its thread to end. The
+        wait polls on the event loop, so other tasks keep running and no executor is used."""
+        box = self.mailbox
+        box.stop()
+        thread = box._thread
+        if thread is not None and thread is not threading.current_thread():
+            deadline = time.monotonic() + box.timing.close_timeout
+            while thread.is_alive() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
         if self._own:
             self._executor.shutdown(wait=False)
 

@@ -108,6 +108,45 @@ class Async(FakeCase):
             return time.monotonic() - started
         self.assertLess(self.run_async(main), FAST.close_timeout)
 
+    def test_close_waits_for_the_receive_thread_without_blocking_the_loop(self):
+        box = self.abox()
+        original = box.mailbox._call
+
+        def slow_to_end(method, route, **kwargs):
+            try:
+                return original(method, route, **kwargs)
+            finally:
+                if route == "wait":
+                    time.sleep(0.3)  # the thread lingers after the wait is shut down
+
+        box.mailbox._call = slow_to_end
+
+        async def main():
+            async def consume():
+                async for _ in box.messages("robot"):
+                    pass
+            task = asyncio.create_task(consume())
+            while not self.fake.waiters:
+                await asyncio.sleep(0.01)
+            ticks = []
+
+            async def tick():
+                while True:
+                    ticks.append(time.monotonic())
+                    await asyncio.sleep(0.01)
+            ticker = asyncio.create_task(tick())
+            started = time.monotonic()
+            await box.close()
+            took = time.monotonic() - started
+            alive = [t for t in receive_threads() if t.is_alive()]
+            ticker.cancel()
+            await task
+            return took, alive, len(ticks)
+        took, alive, ticks = self.run_async(main)
+        self.assertEqual(alive, [])
+        self.assertLess(took, FAST.close_timeout)
+        self.assertGreater(ticks, 5)
+
     def test_revoked_is_raised_from_messages(self):
         credentials = self.creds()
         box = amc.AsyncMailbox(credentials, timing=FAST)

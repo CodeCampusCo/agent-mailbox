@@ -94,7 +94,8 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
   are done with a message. One process never hands on a message twice.
 - `on_state` is called with `"ok"`, `"offline"` or `"updating"` on each change, so a screen can
   say "cannot reach the mailbox". The loop retries by itself.
-- `close()` stops the loop from any thread within 2 seconds, also during a held wait.
+- `close()` stops the loop from any thread, also during a held wait, and waits up to
+  `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the same without waiting.
 
 Delivery is at least once: a restart hands on again everything not acked, with `seen_before`
 true. Make handlers idempotent, keyed on `message.id`.
@@ -150,8 +151,10 @@ async def main():
 asyncio.run(main())
 ```
 
-Breaking out of the `async for`, or cancelling the task that runs it, stops the receive thread.
-`Revoked` and `InUse` are raised from the iteration. The owner's spoken commands go out with
+Breaking out of the `async for`, or cancelling the task that runs it, stops the receive thread
+without waiting for it. `await box.close()`, which `async with` calls on exit, also waits up to
+`Timing.close_timeout` (2 s) for that thread to end. It waits by polling on the event loop, so
+other tasks keep running. `Revoked` and `InUse` are raised from the iteration. The owner's spoken commands go out with
 `await box.send(...)`.
 
 ## Errors
