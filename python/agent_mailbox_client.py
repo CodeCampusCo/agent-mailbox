@@ -633,12 +633,16 @@ class Mailbox:
             self._state.add([message.id])
 
     def _not_handed(self, messages):
-        """Forget messages the loop queued that never reached the handler or consumer."""
+        """Forget messages the loop queued that never reached the handler or consumer, and ask
+        a running loop to read them again: it skipped them while they were queued."""
         ids = {m.id for m in messages}
+        if not ids:
+            return
         with self._lock:
             self._delivered -= ids
         if self._state:
             self._state.remove(ids)
+        self._request_drain()
 
     def _start(self, session, deliver, on_state, on_end=None):
         if not isinstance(session, str) or not SESSION_RE.fullmatch(session):

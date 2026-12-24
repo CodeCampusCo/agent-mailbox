@@ -76,6 +76,28 @@ class Races(FakeCase):
         restarted.receive(got, "robot")
         self.assertTrue(until(lambda: got.ids == ids[1:]))
 
+    def test_receive_again_while_the_old_handler_is_busy_delivers_its_backlog(self):
+        ids = [self.send("lead@owner", "robot", f"m{i}")["id"] for i in range(3)]
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def busy(message):
+            started.set()
+            release.wait(5)
+
+        box = self.box()
+        box.receive(busy, "robot")
+        self.assertTrue(started.wait(5))
+        self.assertTrue(until(lambda: self.calls("wait") >= 1))  # the other two are queued
+        box.close()
+        got = Collector()
+        waits = self.calls("wait")
+        box.receive(got, "robot")
+        self.assertTrue(until(lambda: self.calls("wait") > waits))  # the new loop drained, skipping them
+        self.assertEqual(got.ids, [])
+        release.set()  # the old handler thread now finds the two queued ones stopped
+        self.assertTrue(until(lambda: got.ids == ids[1:], 3))
+
     def test_ending_messages_early_stores_only_ids_the_consumer_got(self):
         import asyncio
         credentials, state = self.creds(), os.path.join(self.tmp, "state")
