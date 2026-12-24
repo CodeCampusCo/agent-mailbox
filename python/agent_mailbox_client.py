@@ -570,19 +570,35 @@ class Mailbox:
         thread, one message at a time, so a slow handler never stalls waits or lease renewal."""
         handoff = queue.SimpleQueue()
 
-        def dispatch():
+        def dispatch(stop):
             while True:
                 message = handoff.get()
-                if message is None or self._stop.is_set():
+                if message is None:
                     return
+                if stop.is_set():  # queued but never handled: not handed on
+                    self._not_handed([message])
+                    continue
+                self._handing_on(message)
                 try:
                     handler(message)
                 except Exception as error:
                     log.error("handler failed on %s: %s", message.id, type(error).__name__)
 
-        worker = threading.Thread(target=dispatch, name="agent-mailbox-handler", daemon=True)
-        self._start(session, handoff.put, on_state, on_end=lambda: handoff.put(None))
-        worker.start()
+        stop = self._start(session, handoff.put, on_state, on_end=lambda: handoff.put(None))
+        threading.Thread(target=dispatch, args=(stop,), name="agent-mailbox-handler", daemon=True).start()
+
+    def _handing_on(self, message):
+        """Record `message` as handed on, just before the handler or consumer gets it."""
+        if self._state:
+            self._state.add([message.id])
+
+    def _not_handed(self, messages):
+        """Forget messages the loop queued that never reached the handler or consumer."""
+        ids = {m.id for m in messages}
+        with self._lock:
+            self._delivered -= ids
+        if self._state:
+            self._state.remove(ids)
 
     def _start(self, session, deliver, on_state, on_end=None):
         if not isinstance(session, str) or not SESSION_RE.fullmatch(session):
@@ -594,11 +610,13 @@ class Mailbox:
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("this Mailbox already has a receive loop")
             self._error = None
-            self._stop.clear()
+            self._stop = threading.Event()  # one per run, so an old handler thread keeps its own
             self._wake.clear()
             self._thread = threading.Thread(target=self._run, args=(session, deliver, on_state, on_end),
                                             name="agent-mailbox-receive", daemon=True)
+            stop = self._stop
         self._thread.start()
+        return stop
 
     def stop(self):
         """Stop the receive loop without waiting: set the flag and shut down an in-flight wait."""
@@ -748,14 +766,12 @@ class Mailbox:
                 if complete:
                     self._hidden.clear()
                     self._acked &= seen
-            if new:
-                if self._state:
-                    self._state.add(m.id for m in new)
-                for message in new:
-                    if self._stop.is_set():
-                        raise _Stopped
-                    log.info("delivering %s from %s", message.id, message.sender)
-                    deliver(message)
+            for index, message in enumerate(new):
+                if self._stop.is_set():
+                    self._not_handed(new[index:])
+                    raise _Stopped
+                log.info("delivering %s from %s", message.id, message.sender)
+                deliver(message)
             if not new or complete:
                 break
         self._update_unreachable()
@@ -834,17 +850,24 @@ class AsyncMailbox:
         loop = asyncio.get_running_loop()
         inbox = asyncio.Queue()
         end = object()
+        box = self.mailbox
+        finished = False
+
+        def accept(item):
+            if finished and item is not end:
+                box._not_handed([item])
+            else:
+                inbox.put_nowait(item)
 
         def put(item):
             with contextlib.suppress(RuntimeError):  # the loop is closed
-                loop.call_soon_threadsafe(inbox.put_nowait, item)
+                loop.call_soon_threadsafe(accept, item)
 
         def state(value):
             if on_state:
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(on_state, value)
 
-        box = self.mailbox
         box._start(session, put, state, on_end=lambda: put(end))
         try:
             while True:
@@ -853,9 +876,22 @@ class AsyncMailbox:
                     if box.error is not None:
                         raise box.error
                     return
+                if box._state:
+                    try:
+                        await self._run(box._handing_on, item)
+                    except BaseException:
+                        box._not_handed([item])
+                        raise
                 yield item
         finally:
+            finished = True
             box.stop()
+            left = []
+            while not inbox.empty():
+                item = inbox.get_nowait()
+                if item is not end:
+                    left.append(item)
+            box._not_handed(left)
 
     async def close(self):
         self.mailbox.stop()

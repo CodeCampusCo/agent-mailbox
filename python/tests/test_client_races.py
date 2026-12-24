@@ -49,6 +49,49 @@ class Races(FakeCase):
         self.assertEqual(got.ids, [first, second])
         self.assertEqual(box.unacked(), [second])
 
+    def test_close_with_a_handler_backlog_stores_only_ids_the_handler_got(self):
+        credentials, state = self.creds(), os.path.join(self.tmp, "state")
+        ids = [self.send("lead@owner", "robot", f"m{i}")["id"] for i in range(3)]
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        handled = []
+
+        def handler(message):
+            handled.append(message.id)
+            started.set()
+            release.wait(5)
+
+        box = self.box(credentials=credentials, state_dir=state)
+        box.receive(handler, "robot")
+        self.assertTrue(started.wait(5))
+        box.close()
+        release.set()
+        time.sleep(0.3)
+        self.assertEqual(handled, ids[:1])
+        self.assertEqual(box.unacked(), ids[:1])
+        restarted = self.box(credentials=credentials, state_dir=state)
+        self.assertEqual(restarted.unacked(), ids[:1])
+        got = Collector()
+        restarted.receive(got, "robot")
+        self.assertTrue(until(lambda: got.ids == ids[1:]))
+
+    def test_ending_messages_early_stores_only_ids_the_consumer_got(self):
+        import asyncio
+        credentials, state = self.creds(), os.path.join(self.tmp, "state")
+        ids = [self.send("lead@owner", "robot", f"m{i}")["id"] for i in range(3)]
+
+        async def main():
+            box = amc.AsyncMailbox(credentials, state_dir=state, timing=FAST)
+            async for message in box.messages("robot"):
+                await asyncio.sleep(0.3)  # the other two are queued by now
+                break
+            await asyncio.sleep(0.2)
+            await box.close()
+            return message.id, box.unacked()
+        first, unacked = asyncio.run(main())
+        self.assertEqual((first, unacked), (ids[0], ids[:1]))
+        self.assertEqual(self.box(credentials=credentials, state_dir=state).unacked(), ids[:1])
+
 
 if __name__ == "__main__":
     unittest.main()
