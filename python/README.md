@@ -93,7 +93,13 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
 - Mail stays unread until you ack it, by id, at any later time, also after a restart. Ack when you
   are done with a message. One process never hands on a message twice.
 - `on_state` is called with `"ok"`, `"offline"` or `"updating"` on each change, so a screen can
-  say "cannot reach the mailbox". The loop retries by itself.
+  say "cannot reach the mailbox". The loop retries by itself, backing off from
+  `Timing.offline_base` (1 s), doubling to `Timing.offline_cap` (60 s), with full jitter.
+- After `"offline"` or `"updating"`, only a wait that completes (a held wait that returns on time,
+  or one that returns mail) reports `"ok"` again and resets the backoff; a successful join or
+  drain read does neither. So behind a proxy that cuts every long poll while short requests pass,
+  the state stays `"offline"`, the backoff climbs to its cap, and mail still arrives from the
+  drain reads between the retries. After an outage `"ok"` can come up to one hold (50 s) late.
 - `close()` stops the loop from any thread, also during a held wait, a TCP connect or a TLS
   handshake, and waits up to `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the
   same without waiting.

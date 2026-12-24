@@ -32,6 +32,7 @@ class FakeMailbox:
         self.waiters = Counter()
         self.last_held_wait, self.last_activity, self.token_sources = {}, {}, {}
         self.drop_wait = 0
+        self.cut_waits = False  # a proxy that cuts every wait while other requests pass
         self.drop_send = False
         self.fail_mark = False
         self.drop_mark = False
@@ -361,6 +362,8 @@ class FakeMailbox:
                 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", hold) or not math.isfinite(float(hold))):
             raise Fault(400, "invalid")
         hold = float(hold)
+        if self.cut_waits:
+            return None
         key = address, args["session"]
         sessions = self.live_sessions(address)
         if sessions and key[1] not in sessions:

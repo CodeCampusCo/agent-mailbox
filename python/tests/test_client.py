@@ -482,10 +482,10 @@ class Receive(FakeCase):
         states = []
         box.receive(Collector(), "robot", on_state=states.append)
         self.assertTrue(until(lambda: states == ["ok"]))
-        # Drop one held wait. The fake drops only waits, so with drops left the retry's drain read
-        # succeeds ("ok") and the next wait drops ("offline"): a real flap the test could not
-        # time. With one drop the order is fixed: offline, then ok once the retry gets through.
-        self.fake.drop_wait = 1
+        # Drop three held waits. The fake drops only waits, so each retry's drain read succeeds;
+        # a drain does not report ok after a failure, so the state stays offline until a wait
+        # completes, and then reports ok once.
+        self.fake.drop_wait = 3
         self.assertTrue(until(lambda: states == ["ok", "offline", "ok"]))
         self.assertEqual(self.fake.drop_wait, 0)
         self.fake.updating = True
@@ -495,6 +495,35 @@ class Receive(FakeCase):
         self.assertEqual(states, ["ok", "offline", "ok", "updating", "ok"])
         sent = self.send("lead@owner", "robot", "after")
         self.assertTrue(until(lambda: box.unacked() == [sent["id"]]))
+
+    def test_a_proxy_that_cuts_every_wait_backs_off_to_the_cap_without_flapping(self):
+        # Every wait is cut while drain reads pass. Only a completed wait resets the backoff and
+        # reports ok, so the backoff climbs to its cap and on_state stays offline.
+        timing = amc.Timing(**{**FAST.__dict__, "offline_base": 0.01, "offline_cap": 0.08})
+        real, bounds = amc.Timing.offline_delay, []
+
+        def delay(self, failures, rand=None):
+            bounds.append(min(self.offline_cap, self.offline_base * 2 ** max(0, failures - 1)))
+            return real(self, failures)
+
+        box, got, states = self.box(timing=timing), Collector(), []
+        with mock.patch.object(amc.Timing, "offline_delay", delay):
+            box.receive(got, "robot", on_state=states.append)
+            self.assertTrue(until(lambda: states == ["ok"] and self.fake.waiters))
+            self.fake.cut_waits = True
+            sent = self.send("lead@owner", "robot", "during the cuts")["id"]
+            self.assertTrue(until(lambda: bounds.count(timing.offline_cap) >= 3))
+            self.assertTrue(until(lambda: got.ids == [sent]))  # delivered by a drain
+            self.assertEqual(states, ["ok", "offline"])
+            self.assertEqual(bounds[:4], [0.01, 0.02, 0.04, 0.08])
+            self.fake.cut_waits = False
+            self.assertTrue(until(lambda: states == ["ok", "offline", "ok"]))
+            steps = len(bounds)
+            self.fake.drop_wait = 1  # the first failure after a completed wait starts at the base
+            self.assertTrue(until(lambda: len(bounds) > steps))
+            self.assertEqual(bounds[steps], timing.offline_base)
+        self.assertLessEqual(len(states) - 1, len(bounds))
+        self.assertIsNone(box.error)
 
     def test_revocation_during_a_wait_raises_revoked(self):
         credentials = self.creds()

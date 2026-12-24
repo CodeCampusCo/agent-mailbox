@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev2"
+__version__ = "0.1.0.dev3"
 
 import argparse
 import asyncio
@@ -902,7 +902,8 @@ class Mailbox:
                             body["display_name"] = self.display_name
                         self._call("POST", "join", body=body, track=self._track)
                         joined = True
-                        report("ok")
+                        if not failures:
+                            report("ok")
                     if not resent:
                         self._resend_outbox(self._stop)
                         resent = True
@@ -915,11 +916,13 @@ class Mailbox:
                         highest, _, _ = self._drain(deliver)
                         cursor = max(cursor, highest)
                         need_drain = False
-                        report("ok")
-                        failures = 0
+                        if not failures:  # after a failure only a completed wait says ok
+                            report("ok")
                     if self._wake.is_set():  # an ack asked for a drain since the last one
                         continue
                     pending = self._wait(session, cursor)
+                    # Only a wait that completes resets the backoff and reports ok. A drain can
+                    # pass where a proxy cuts every long poll, so it must not reset either one.
                     report("ok")
                     failures = 0
                     if pending:
