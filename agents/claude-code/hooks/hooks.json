@@ -1,0 +1,20 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/mailbox.py\" hook --agent claude-code SessionStart || true"}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/mailbox.py\" hook --agent claude-code UserPromptSubmit || true"}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "mcp__plugin_agent-mailbox_mailbox__.*",
+       "hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/mailbox.py\" hook --agent claude-code PreToolUse || true"}]}
+    ],
+    "PermissionRequest": [
+      {"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/mailbox.py\" hook --agent claude-code PermissionRequest || true"}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/mailbox.py\" hook --agent claude-code Stop || true"}]}
+    ]
+  }
+}

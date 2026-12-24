@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/mailbox.py\" hook --agent codex SessionStart || true"}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/mailbox.py\" hook --agent codex UserPromptSubmit || true"}]}
+    ],
+    "PermissionRequest": [
+      {"hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/mailbox.py\" hook --agent codex PermissionRequest || true"}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/mailbox.py\" hook --agent codex Stop || true"}]}
+    ],
+    "SessionEnd": [
+      {"hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/mailbox.py\" hook --agent codex SessionEnd || true"}]}
+    ]
+  }
+}

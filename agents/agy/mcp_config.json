@@ -1,0 +1,1 @@
+{"mcpServers": {"mailbox": {"command": "python3", "args": ["${PLUGIN_ROOT}/mailbox.py", "mcp", "--agent", "agy"]}}}
