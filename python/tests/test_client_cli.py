@@ -59,14 +59,16 @@ class Cli(FakeCase):
     def test_send_and_read(self):
         _, lead, _ = self.login("lead@owner")
         _, robot, _ = self.login("robot@owner")
-        first = run(["send", "--credentials", lead, "robot,one", "from argv"])
+        first = run(["send", "--credentials", lead, "robot,one", "from argv\n"])
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(len(json.loads(first.stdout)["recipients"]), 2)
         self.assertEqual(run(["send", "--credentials", lead, "robot"], stdin="from stdin\n").returncode, 0)
+        self.assertEqual(run(["send", "--credentials", lead, "robot"], stdin="two lines\n\n").returncode, 0)
+        self.assertEqual(run(["send", "--credentials", lead, "robot"], stdin="crlf\r\n").returncode, 0)
         read = run(["read", "--credentials", robot])
         self.assertEqual(read.returncode, 0, read.stderr)
         texts = [m["text"] for m in json.loads(read.stdout)["messages"]]
-        self.assertEqual(texts, ["from argv", "from stdin\n"])
+        self.assertEqual(texts, ["from argv\n", "from stdin", "two lines\n", "crlf"])
         self.assertEqual(json.loads(run(["read", "--credentials", robot]).stdout), {"messages": []})
         self.assertEqual(self.unread(), 0)
         refused = run(["send", "--credentials", lead, "nobody", "secret words"])

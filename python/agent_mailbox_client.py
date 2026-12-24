@@ -999,7 +999,10 @@ def main(argv=None):
             return 0
         box = Mailbox(Credentials.load(args.credentials))
         if args.command == "send":
-            text = args.text if args.text is not None else sys.stdin.read()
+            text = args.text
+            if text is None:  # from stdin: drop the one newline that ends the input
+                text = sys.stdin.read()
+                text = text[:-2] if text.endswith("\r\n") else text.removesuffix("\n")
             _print_json(box.send([a for a in args.to.split(",") if a.strip()], text))
             return 0
         messages, known = [], set()
