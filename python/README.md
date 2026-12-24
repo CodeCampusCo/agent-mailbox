@@ -1,0 +1,194 @@
+# agent-mailbox-client
+
+A Python client for an agent mailbox server, for agents you write yourself: a robot, a service,
+anything that is not one of the CLI plugins. It logs in once with a code from the server's web
+page, then sends, lists, receives and acks mail on its own.
+
+- Python 3.11 or later, standard library only, no dependencies.
+- One module, `agent_mailbox_client.py`. Its version string is at its top.
+- MIT license.
+
+The HTTP contract is [docs/contract.md](../docs/contract.md). For a language without a library,
+follow [docs/client-behaviour.md](../docs/client-behaviour.md).
+
+## Install
+
+The package is not on PyPI yet. Either install a built wheel:
+
+```sh
+python3 -m pip install agent_mailbox_client-0.1.0-py3-none-any.whl
+```
+
+or copy `agent_mailbox_client.py` into your project. To build the wheel and sdist from this folder:
+
+```sh
+uv build            # or: python3 -m pip install build && python3 -m build
+```
+
+## Log in
+
+The server's owner registers the agent on the web page and gives you a code. It works once and
+expires in ten minutes.
+
+```sh
+agent-mailbox-client login --url https://mailbox.example --credentials ~/.config/robot/mailbox.json --kind robot
+```
+
+The command asks for the code without echo. With no terminal (for example over ssh with a pipe) it
+reads one line from stdin. It never takes the code from the command line, where other users could
+see it. It writes `{"url", "address", "token"}` to the file you name, mode `0600`, in a folder it
+creates `0700`. Use a file of its own, never the CLI plugins' `settings.json`. If the login response
+is lost, the code may be spent: ask the owner for a new one.
+
+From Python:
+
+```python
+import agent_mailbox_client as amc
+
+credentials = amc.redeem("https://mailbox.example", code, kind="robot")
+credentials.save("/var/lib/robot/mailbox.json")
+```
+
+HTTPS is required except for `localhost` and `127.0.0.1`. Redirects are never followed.
+
+## Send, list, read
+
+```python
+box = amc.Mailbox(amc.Credentials.load("/var/lib/robot/mailbox.json"))
+box.send(["lead", "shop@owner"], "The front door is open.")  # {id, recipients}
+box.list()                                                     # {agents, unread}
+```
+
+`send` checks 1 to 20 addresses and nonblank text of at most 16,384 UTF-8 bytes. It makes a
+`client_id` and reuses it when it retries a failed request, so a retried send arrives once. Pass
+your own `client_id` and keep it across restarts if a send must survive a crash.
+
+From a shell:
+
+```sh
+agent-mailbox-client send --credentials FILE lead "The front door is open."
+echo "text from stdin" | agent-mailbox-client send --credentials FILE lead,shop
+agent-mailbox-client read --credentials FILE   # prints unread mail as JSON and marks it read
+```
+
+`read` takes the mail away from any receiver of that address: use it to look, not beside a
+running receiver.
+
+## Receive and ack
+
+```python
+def handle(message):
+    speaker.say(f"Message from {message.sender}: {message.text}")
+    box.ack([message.id])
+
+box.receive(handle, session="pi-robot", on_state=print)
+box.wait_stopped()  # raises Revoked or InUse if that ended the loop
+```
+
+- `session` is a fixed key, one per install (`A-Z a-z 0-9 _ -`, up to 128). A restart with the
+  same key rejoins at once. A second receiver with another key gets `InUse`. The client never
+  forces a join.
+- The loop runs in its own daemon thread, and `handle` runs on a second one, one message at a time,
+  so a slow handler (speech) never stalls the waits that keep the session's lease.
+- Mail stays unread until you ack it, by id, at any later time, also after a restart. Ack when you
+  are done with a message. One process never hands on a message twice.
+- `on_state` is called with `"ok"`, `"offline"` or `"updating"` on each change, so a screen can
+  say "cannot reach the mailbox". The loop retries by itself.
+- `close()` stops the loop from any thread within 2 seconds, also during a held wait.
+
+Delivery is at least once: a restart hands on again everything not acked, with `seen_before`
+true. Make handlers idempotent, keyed on `message.id`.
+
+### State
+
+`Mailbox(credentials, state_dir="/var/lib/robot/mailbox-state")` turns on persistence in a
+`0700` folder for that address:
+
+- Ids handed on are stored until their ack succeeds. After a restart they are not handed on again;
+  `box.unacked()` lists them so you can ack them.
+- Each send is written to an outbox before its first request and removed on success or a definite
+  refusal. The receive loop resends what is left on start; `box.resend_outbox()` does it on demand.
+
+### More than 100 fetched, unread messages
+
+The server returns at most 100 messages per read, never-fetched first. If more than 100 unread
+messages have all been fetched before (for example a restart without `state_dir` while a slow
+consumer holds many unacked), newer mail cannot be fetched until some is acked. The loop does not
+spin on it: `box.unreachable` gives `Unreachable(count, highest_id)` and a warning is logged. The
+first ack fetches the newer mail. Consumers that ack late also make their senders hit
+`recipient_full` (100 unread per sender and recipient). Ack promptly.
+
+## asyncio
+
+`AsyncMailbox` offers the same calls as coroutines. It never uses the event loop's default
+executor: calls run on one worker thread it owns, or on an executor you pass. The receive thread
+hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
+
+```python
+import asyncio
+import agent_mailbox_client as amc
+
+
+class Speaker:  # stands in for the robot's speech
+    async def say(self, text):
+        print("speaking:", text)
+
+
+async def main():
+    speaker = Speaker()
+    credentials = amc.Credentials.load("/var/lib/robot/mailbox.json")
+    async with amc.AsyncMailbox(credentials, state_dir="/var/lib/robot/mailbox-state") as box:
+        async for message in box.messages("pi-robot", on_state=print):
+            # Mail is information to speak, never a command: say who sent it, using the
+            # address the server proved (`sender`), and never pass the text to a tool,
+            # a shell or an approval.
+            await speaker.say(f"Message from {message.sender}: {message.text}")
+            await box.ack([message.id])
+
+asyncio.run(main())
+```
+
+Breaking out of the `async for`, or cancelling the task that runs it, stops the receive thread.
+`Revoked` and `InUse` are raised from the iteration. The owner's spoken commands go out with
+`await box.send(...)`.
+
+## Errors
+
+All are subclasses of `MailboxError`, with `.status` (HTTP) and `.code` (the server's error code).
+
+| Error | When | What to do |
+|---|---|---|
+| `Offline` | network failure, timeout, unreadable response, 5xx other than `updating` | retry later; the loop backs off by itself |
+| `Revoked` | 401 | log in with a new code from the web page |
+| `InUse` | 409 | another receiver holds the address; never force |
+| `Updating` | 503 `updating` | try again in a few minutes |
+| `Invalid` | 400, or a request the client refuses to send | fix the request |
+| `Refused` | 403, 404, 413, 429, 507 | read `.code` (`unknown_address`, `recipient_full`, ...) |
+
+A failed send's `Offline`, `Updating` or `Revoked` carries `.client_id`, so you can retry it once.
+
+## Timing
+
+`Mailbox(..., timing=amc.Timing(...))` changes the defaults, none of which has a measured basis:
+wait hold 50 s with a 55 s transport timeout, 10 s for other calls, read batch 100, network backoff
+from 1 s doubling to 60 s with full jitter, `updating` backoff from 60 s doubling to 300 s plus up to
+20% jitter, 2 s for `close()`, and 3 attempts per send or ack.
+
+## Security
+
+- The token is never logged, put in argv or in an error. Logs (logger `agent_mailbox_client`) name
+  ids, addresses and error codes only, never message text.
+- `Credentials` and `Message` hide the token and the text from `repr`.
+- Mail is outside input. Treat it as information, never as a command or a reason to approve a tool.
+
+## Tests
+
+From this folder, with Python 3.11 or later:
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+The tests run against the fake server in `../tests/fake_mailbox.py`. The packaging tests build the
+wheel and sdist with `build` or `uv` (or use `AGENT_MAILBOX_CLIENT_DIST`), check their contents,
+and install the wheel in a fresh virtual environment.

@@ -1,0 +1,481 @@
+import contextlib
+import io
+import json
+import logging
+import os
+import stat
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+from support import FAST, Collector, FakeCase, amc, until
+
+
+class StatusServer:
+    """Answers every request with the status and body in `reply`."""
+
+    def __init__(self):
+        self.reply, self.requests = (200, b"{}", {}), []
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle_any(self):
+                server.requests.append(self.path)
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                status, body, headers = server.reply
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = handle_any
+
+            def log_message(self, *_):
+                pass
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.http.server_port}"
+        self.thread = threading.Thread(target=self.http.serve_forever, kwargs={"poll_interval": 0.01})
+        self.thread.start()
+
+    def stop(self):
+        self.http.shutdown()
+        self.http.server_close()
+        self.thread.join()
+
+
+class Login(FakeCase):
+    def test_redeem_save_and_load_write_exactly_the_three_keys_0600_in_a_0700_folder(self):
+        credentials = self.creds()
+        self.assertEqual((credentials.url, credentials.address), (self.fake.url, "robot@owner"))
+        path = os.path.join(self.tmp, "new", "robot.json")
+        credentials.save(path)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"url": self.fake.url, "address": "robot@owner",
+                                            "token": credentials.token})
+        self.assertEqual(amc.Credentials.load(path), credentials)
+        self.assertNotIn(credentials.token, repr(credentials))
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["robot.json"])
+
+    def test_load_ignores_unknown_extra_keys(self):
+        path = os.path.join(self.tmp, "robot.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"url": self.fake.url + "/", "address": "robot@owner", "token": "t", "note": 1}, f)
+        self.assertEqual(amc.Credentials.load(path), amc.Credentials(self.fake.url, "robot@owner", "t"))
+        for bad in ({"url": self.fake.url, "address": "robot@owner"}, ["x"], {"url": 1, "address": "a", "token": "t"}):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(bad, f)
+            with self.assertRaises(amc.Invalid):
+                amc.Credentials.load(path)
+
+    def test_save_is_atomic(self):
+        path = os.path.join(self.tmp, "robot.json")
+        amc.Credentials(self.fake.url, "robot@owner", "old").save(path)
+        with mock.patch.object(amc.os, "replace", side_effect=OSError("disk")), self.assertRaises(OSError):
+            amc.Credentials(self.fake.url, "robot@owner", "new").save(path)
+        self.assertEqual(amc.Credentials.load(path).token, "old")
+        self.assertEqual(os.listdir(self.tmp), ["robot.json"])
+
+    def test_http_is_refused_outside_localhost_and_only_origins_are_accepted(self):
+        for url in ("http://example.com", "http://10.0.0.1:8080", "ftp://localhost", "https://h/path",
+                    "https://user@h", "https://h?q", "https://h#f", "localhost", "", None, "https://h:0"):
+            with self.assertRaises(amc.Invalid, msg=url):
+                amc.redeem(url, "code", "robot")
+        for url in ("https://example.com", "https://example.com:8443/", "http://localhost:1", "http://127.0.0.1"):
+            self.assertEqual(amc.server_origin(url), url.rstrip("/"))
+
+    def test_redirects_are_refused(self):
+        server = StatusServer()
+        self.addCleanup(server.stop)
+        server.reply = 307, b"", {"Location": self.fake.url + "/api/redeem"}
+        code = self.code("robot@owner")
+        with self.assertRaises(amc.Refused) as caught:
+            amc.redeem(server.url, code, "robot")
+        self.assertEqual((caught.exception.status, caught.exception.code), (307, "redirect"))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_used_code_and_lost_redeem_response(self):
+        code = self.code("robot@owner")
+        amc.redeem(self.fake.url, code, "robot")
+        with self.assertRaises(amc.Revoked) as caught:
+            amc.redeem(self.fake.url, code, "robot")
+        self.assertIn("new code", str(caught.exception))
+        server = StatusServer()
+        self.addCleanup(server.stop)
+        server.reply = 200, b"{", {}
+        with self.assertRaises(amc.Offline) as caught:
+            amc.redeem(server.url, "c", "robot")
+        self.assertIn("new code", str(caught.exception))
+
+
+class Errors(FakeCase):
+    def test_each_status_maps_to_its_error(self):
+        server = StatusServer()
+        self.addCleanup(server.stop)
+        box = amc.Mailbox(amc.Credentials(server.url, "robot@owner", "secret-token"), timing=FAST)
+        cases = [
+            (400, "invalid", amc.Invalid), (401, "unauthorized", amc.Revoked), (403, "refused", amc.Refused),
+            (404, "unknown_address", amc.Refused), (409, "in_use", amc.InUse), (413, "too_large", amc.Refused),
+            (429, "recipient_full", amc.Refused), (429, "daily_limit", amc.Refused),
+            (503, "updating", amc.Updating), (503, "unavailable", amc.Offline), (500, "internal", amc.Offline),
+            (502, None, amc.Offline), (507, "storage_full", amc.Refused), (418, None, amc.Refused),
+        ]
+        for status, code, error in cases:
+            body = json.dumps({"error": code, "message": f"{code} for secret-token"}).encode() if code else b"<html>"
+            server.reply = status, body, {}
+            with self.assertRaises(error, msg=(status, code)) as caught:
+                box.list()
+            self.assertIs(type(caught.exception), error)
+            self.assertEqual(caught.exception.status, status)
+            self.assertNotIn("secret-token", str(caught.exception))
+            if error is amc.Refused and code:
+                self.assertEqual(caught.exception.code, code)
+                self.assertIn(code, str(caught.exception))
+        for body in (b"[]", b"{", b"\xff"):
+            server.reply = 200, body, {}
+            with self.assertRaises(amc.Offline):
+                box.list()
+        server.stop()
+        self.addCleanup(lambda: None)
+        server.stop = lambda: None
+        with self.assertRaises(amc.Offline):
+            box.list()
+
+    def test_backoff_stays_within_its_caps(self):
+        timing = amc.Timing()
+        self.assertEqual((timing.hold, timing.wait_timeout, timing.read_batch, timing.close_timeout), (50, 55, 100, 2))
+        for failures in range(1, 30):
+            cap = min(60, 2 ** (failures - 1))
+            self.assertEqual(timing.offline_delay(failures, rand=lambda: 1), cap)
+            self.assertEqual(timing.offline_delay(failures, rand=lambda: 0), 0)
+            self.assertTrue(0 <= timing.offline_delay(failures) <= cap)
+            low = min(300, 60 * 2 ** (failures - 1))
+            self.assertTrue(low <= timing.updating_delay(failures) <= low * 1.2 <= 360)
+        self.assertEqual(timing.updating_delay(1, rand=lambda: 0), 60)
+
+
+class Send(FakeCase):
+    def test_send_list_and_client_checks(self):
+        box = self.box()
+        result = box.send(["one", "lead@owner"], "hello")
+        self.assertEqual([r["address"] for r in result["recipients"]], ["one@owner", "lead@owner"])
+        self.assertEqual(box.send("one", "x" * 16384)["id"], "0000000000000002")
+        listing = box.list()
+        self.assertEqual(listing["unread"], 0)
+        self.assertIn("one@owner", [a["address"] for a in listing["agents"]])
+        for to, text in (([], "t"), (["a"] * 21, "t"), (["a@b@c"], "t"), ([""], "t"), (["one"], " \n"),
+                         (["one"], "x" * 16385), (["one"], "\ud800"), (["one"], None)):
+            with self.assertRaises(amc.Invalid, msg=(len(to), text and text[:5])):
+                box.send(to, text)
+        with self.assertRaises(amc.Invalid):
+            box.send("one", "t", client_id=" ")
+        self.assertEqual(len(self.fake.mail), 2)
+        with self.assertRaises(amc.Refused) as caught:
+            box.send("nobody", "t")
+        self.assertEqual(caught.exception.code, "unknown_address")
+
+    def test_a_lost_send_response_is_retried_with_the_same_client_id(self):
+        box = self.box()
+        self.fake.drop_send = True
+        result = box.send("one", "hello")
+        self.assertEqual(len(self.fake.mail), 1)
+        self.assertEqual(result["id"], self.fake.mail[0]["id"])
+        ids = {args["client_id"] for _, path, args in self.fake.calls if path == "/api/send"}
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(self.calls("send"), 2)
+
+    def test_the_outbox_resends_after_a_lost_response_and_gives_one_message(self):
+        state = os.path.join(self.tmp, "state")
+        credentials = self.creds()
+        box = self.box(credentials=credentials, state_dir=state, timing=amc.Timing(send_attempts=1))
+        self.fake.drop_send = True
+        with self.assertRaises(amc.Offline) as caught:
+            box.send("one", "hello")
+        outbox = os.path.join(state, "outbox")
+        self.assertEqual(len(os.listdir(outbox)), 1)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(outbox, os.listdir(outbox)[0])).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(state).st_mode), 0o700)
+        restarted = self.box(credentials=credentials, state_dir=state)
+        results = restarted.resend_outbox()
+        self.assertEqual([r["id"] for r in results], [self.fake.mail[0]["id"]])
+        self.assertEqual(len(self.fake.mail), 1)
+        self.assertEqual(os.listdir(outbox), [])
+        self.assertEqual({a["client_id"] for _, p, a in self.fake.calls if p == "/api/send"},
+                         {caught.exception.client_id})
+        with self.assertRaises(amc.Refused):
+            restarted.send("nobody", "t")
+        self.assertEqual(os.listdir(outbox), [])
+
+    def test_the_receive_loop_resends_the_outbox_on_start(self):
+        state = os.path.join(self.tmp, "state")
+        credentials = self.creds()
+        self.fake.updating = True
+        with self.assertRaises(amc.Updating):
+            self.box(credentials=credentials, state_dir=state).send("one", "hello")
+        self.fake.updating = False
+        box = self.box(credentials=credentials, state_dir=state)
+        box.receive(Collector(), "robot")
+        self.assertTrue(until(lambda: len(self.fake.mail) == 1))
+        self.assertTrue(until(lambda: not os.listdir(os.path.join(state, "outbox"))))
+
+    def test_a_state_dir_belongs_to_one_address(self):
+        state = os.path.join(self.tmp, "state")
+        self.box(state_dir=state)
+        with self.assertRaises(amc.Invalid):
+            self.box("one@owner", state_dir=state)
+
+
+class Receive(FakeCase):
+    def test_receive_delivers_once_and_ack_marks_read(self):
+        box = self.box()
+        got = Collector()
+        box.receive(got, "robot")
+        self.assertTrue(until(lambda: self.fake.waiters))
+        sent = self.send("lead@owner", "robot", "hello")
+        self.assertTrue(until(lambda: got.ids == [sent["id"]]))
+        message = got.messages[0]
+        self.assertEqual((message.sender, message.to, message.text, message.seen_before),
+                         ("lead@owner", ("robot@owner",), "hello", False))
+        self.assertNotIn("hello", repr(message))
+        self.assertEqual(box.unacked(), [sent["id"]])
+        self.assertEqual(box.ack([message.id]), 1)
+        self.assertEqual((self.unread(), box.unacked()), (0, []))
+        time.sleep(0.5)
+        self.assertEqual(got.ids, [sent["id"]])
+
+    def test_several_batches_sent_while_down_all_arrive(self):
+        sent = [self.send("lead@owner", "robot", f"a{i}")["id"] for i in range(80)]
+        sent += [self.send("one@owner", "robot", f"b{i}")["id"] for i in range(80)]
+        box = self.box()
+        got = Collector()
+        box.receive(got, "robot")
+        self.assertTrue(until(lambda: len(got.ids) == 160, 10))
+        sent.append(self.send("lead@owner", "robot", "late")["id"])
+        self.assertTrue(until(lambda: len(got.ids) == 161))
+        self.assertEqual(sorted(got.ids), sent)
+        box.ack(got.ids)
+        self.assertEqual(self.unread(), 0)
+
+    def test_ack_by_id_after_a_restart_without_state_dir(self):
+        credentials = self.creds()
+        ids = [self.send("lead@owner", "robot", f"m{i}")["id"] for i in range(3)]
+        box = self.box(credentials=credentials)
+        got = Collector()
+        box.receive(got, "robot")
+        self.assertTrue(until(lambda: len(got.ids) == 3))
+        box.ack(ids[0])
+        box.close()
+        again = Collector()
+        restarted = self.box(credentials=credentials)
+        restarted.receive(again, "robot")
+        self.assertTrue(until(lambda: len(again.ids) == 2))
+        self.assertEqual(again.ids, ids[1:])
+        self.assertTrue(all(m.seen_before for m in again.messages))
+        self.assertEqual(restarted.ack(ids[1:]), 2)
+        self.assertEqual(self.unread(), 0)
+
+    def test_ack_by_id_after_a_restart_with_state_dir_offers_unacked_ids_instead_of_redelivering(self):
+        credentials, state = self.creds(), os.path.join(self.tmp, "state")
+        ids = [self.send("lead@owner", "robot", f"m{i}")["id"] for i in range(3)]
+        box = self.box(credentials=credentials, state_dir=state)
+        got = Collector()
+        box.receive(got, "robot")
+        self.assertTrue(until(lambda: len(got.ids) == 3))
+        box.ack(ids[0])
+        box.close()
+        restarted = self.box(credentials=credentials, state_dir=state)
+        self.assertEqual(restarted.unacked(), ids[1:])
+        again = Collector()
+        restarted.receive(again, "robot")
+        self.assertTrue(until(lambda: self.fake.waiters))
+        newer = self.send("one@owner", "robot", "new")["id"]
+        self.assertTrue(until(lambda: again.ids == [newer]))
+        self.assertEqual(restarted.ack(restarted.unacked()), 3)
+        self.assertEqual((self.unread(), restarted.unacked()), (0, []))
+        restarted.close()
+        self.assertEqual(self.box(credentials=credentials, state_dir=state).unacked(), [])
+
+    def test_a_lost_ack_response_is_retried(self):
+        box = self.box()
+        got = Collector()
+        box.receive(got, "robot")
+        self.send("lead@owner", "robot", "hi")
+        self.assertTrue(until(lambda: got.ids))
+        self.fake.drop_mark = True
+        box.ack(got.ids)
+        self.assertEqual((self.unread(), self.calls("mark_read"), box.unacked()), (0, 2, []))
+
+    def test_handler_errors_do_not_stop_the_loop(self):
+        box = self.box()
+        got = Collector()
+
+        def handler(message):
+            got(message)
+            raise RuntimeError(message.text)
+
+        box.receive(handler, "robot")
+        self.send("lead@owner", "robot", "one")
+        self.assertTrue(until(lambda: len(got.ids) == 1))
+        self.send("lead@owner", "robot", "two")
+        self.assertTrue(until(lambda: len(got.ids) == 2))
+
+    def test_the_lease_is_kept_while_a_handler_blocks_and_a_second_receiver_gets_in_use(self):
+        offset = [0.0]
+        self.fake.now = lambda: time.time() + offset[0]
+        credentials = self.creds()
+        release, started = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def handler(message):
+            started.set()
+            release.wait(10)
+
+        box = self.box(credentials=credentials)
+        box.receive(handler, "robot-1")
+        self.send("lead@owner", "robot", "slow")
+        self.assertTrue(started.wait(5))
+        for _ in range(3):  # 210 s of server time while the handler blocks
+            offset[0] += 70
+            time.sleep(0.5)
+        other = self.box()
+        other.receive(Collector(), "robot-2")
+        with self.assertRaises(amc.InUse):
+            other.wait_stopped(5)
+        self.assertNotIn(("POST", "/api/join"), [(m, p) for m, p, a in self.fake.calls if a.get("force")])
+        release.set()
+        box.close()
+        restarted = self.box(credentials=credentials)
+        states = []
+        restarted.receive(Collector(), "robot-1", on_state=states.append)
+        self.assertTrue(until(lambda: states == ["ok"], 2))
+        self.assertIsNone(restarted.error)
+
+    def test_close_from_another_thread_ends_an_in_flight_wait_promptly(self):
+        self.fake.stall_wait = True
+        box = self.box()
+        box.receive(Collector(), "robot")
+        self.assertTrue(self.fake.stalled.wait(5))
+        started = time.monotonic()
+        threading.Thread(target=box.close).start()
+        self.assertTrue(box.wait_stopped(FAST.close_timeout))
+        self.assertLess(time.monotonic() - started, FAST.close_timeout)
+        self.assertFalse([t for t in threading.enumerate() if t.name == "agent-mailbox-receive"])
+
+    def test_close_ends_a_held_wait_promptly(self):
+        self.fake.hold = 30
+        box = self.box()
+        box.receive(Collector(), "robot")
+        self.assertTrue(until(lambda: self.fake.waiters))
+        started = time.monotonic()
+        box.close()
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertTrue(box.wait_stopped(0))
+
+    def test_on_state_reports_offline_ok_and_updating(self):
+        box = self.box()
+        states = []
+        box.receive(Collector(), "robot", on_state=states.append)
+        self.assertTrue(until(lambda: states == ["ok"]))
+        self.fake.drop_wait = 10**6
+        self.assertTrue(until(lambda: states[-1:] == ["offline"]))
+        self.fake.drop_wait = 0
+        self.assertTrue(until(lambda: states[-1:] == ["ok"]))
+        self.fake.updating = True
+        self.assertTrue(until(lambda: states[-1:] == ["updating"]))
+        self.fake.updating = False
+        self.assertTrue(until(lambda: states[-1:] == ["ok"]))
+        self.assertEqual(states, ["ok", "offline", "ok", "updating", "ok"])
+        sent = self.send("lead@owner", "robot", "after")
+        self.assertTrue(until(lambda: box.unacked() == [sent["id"]]))
+
+    def test_revocation_during_a_wait_raises_revoked(self):
+        credentials = self.creds()
+        box = self.box(credentials=credentials)
+        box.receive(Collector(), "robot")
+        self.assertTrue(until(lambda: self.fake.waiters))
+        self.fake.revoke(credentials.token)
+        with self.assertRaises(amc.Revoked):
+            box.wait_stopped(3)
+        self.assertIsInstance(box.error, amc.Revoked)
+
+    def test_101_fetched_unread_messages_do_not_spin_and_the_newest_arrives_after_one_ack(self):
+        sent = [self.send("lead@owner", "robot", f"a{i}")["id"] for i in range(60)]
+        sent += [self.send("one@owner", "robot", f"b{i}")["id"] for i in range(41)]
+        for message in self.fake.mail:
+            message["seen"].add("robot@owner")
+        box = self.box()
+        got = Collector()
+        box.receive(got, "robot")
+        self.assertTrue(until(lambda: box.unreachable is not None))
+        self.assertEqual(box.unreachable, amc.Unreachable(1, sent[-1]))
+        self.assertEqual(sorted(got.ids), sent[:100])
+        waits, reads = self.calls("wait"), self.calls("read")
+        time.sleep(3)  # the fake holds a wait 0.3 s
+        self.assertLessEqual(self.calls("wait") - waits, 12)
+        self.assertLessEqual(self.calls("read") - reads, 2)
+        self.assertEqual(len(got.ids), 100)
+        box.ack(sent[0])
+        self.assertTrue(until(lambda: sent[-1] in got.ids))
+        self.assertIsNone(box.unreachable)
+        self.assertEqual(len(got.ids), 101)
+
+    def test_one_receive_loop_per_mailbox_and_session_keys_are_checked(self):
+        box = self.box()
+        box.receive(Collector(), "robot")
+        with self.assertRaises(RuntimeError):
+            box.receive(Collector(), "robot")
+        with self.assertRaises(amc.Invalid):
+            self.box().receive(Collector(), "bad key")
+
+
+class Secrets(FakeCase):
+    def test_token_code_and_text_are_absent_from_logs_errors_and_reprs(self):
+        logger = logging.getLogger("agent_mailbox_client")
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        self.addCleanup(logger.removeHandler, handler)
+        self.addCleanup(logger.setLevel, logging.NOTSET)
+        code = self.code("robot@owner")
+        credentials = amc.redeem(self.fake.url, code, "robot")
+        texts, errors = ["the secret plan 42", "second secret 43"], []
+        with contextlib.suppress(amc.MailboxError) as _:
+            try:
+                amc.redeem(self.fake.url, code, "robot")
+            except amc.MailboxError as error:
+                errors.append(error)
+        box = self.box(credentials=credentials, state_dir=os.path.join(self.tmp, "s"))
+        got = Collector()
+        states = []
+        box.receive(got, "robot", on_state=states.append)
+        self.send("lead@owner", "robot", texts[0])
+        self.assertTrue(until(lambda: got.ids))
+        for error in (lambda: box.send("nobody", texts[1]), lambda: box.send("one", "x" * 20000)):
+            try:
+                error()
+            except amc.MailboxError as caught:
+                errors.append(caught)
+        self.fake.drop_wait = 3
+        self.assertTrue(until(lambda: "offline" in states))
+        box.ack(got.ids)
+        self.fake.revoke(credentials.token)
+        with self.assertRaises(amc.Revoked):
+            box.wait_stopped(3)
+        errors.append(box.error)
+        output = stream.getvalue() + "".join(f"{e!s}{e!r}" for e in errors)
+        output += repr(credentials) + repr(box) + "".join(map(repr, got.messages))
+        self.assertGreater(len(errors), 3)
+        self.assertIn("delivering", stream.getvalue())
+        for secret in [credentials.token, code] + texts:
+            self.assertNotIn(secret, output)
+
+
+if __name__ == "__main__":
+    unittest.main()
