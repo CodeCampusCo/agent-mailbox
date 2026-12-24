@@ -482,10 +482,12 @@ class Receive(FakeCase):
         states = []
         box.receive(Collector(), "robot", on_state=states.append)
         self.assertTrue(until(lambda: states == ["ok"]))
-        self.fake.drop_wait = 10**6
-        self.assertTrue(until(lambda: states[-1:] == ["offline"]))
-        self.fake.drop_wait = 0
-        self.assertTrue(until(lambda: states[-1:] == ["ok"]))
+        # Drop one held wait. The fake drops only waits, so with drops left the retry's drain read
+        # succeeds ("ok") and the next wait drops ("offline"): a real flap the test could not
+        # time. With one drop the order is fixed: offline, then ok once the retry gets through.
+        self.fake.drop_wait = 1
+        self.assertTrue(until(lambda: states == ["ok", "offline", "ok"]))
+        self.assertEqual(self.fake.drop_wait, 0)
         self.fake.updating = True
         self.assertTrue(until(lambda: states[-1:] == ["updating"]))
         self.fake.updating = False
