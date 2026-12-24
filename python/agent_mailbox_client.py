@@ -900,7 +900,8 @@ class Mailbox:
                 if self._stop.is_set():
                     self._not_handed(new[index:])
                     raise _Stopped
-                log.info("delivering %s from %s", message.id, message.sender)
+                log.info("delivering %s", message.id)
+                log.debug("message %s is from %s", message.id, message.sender)
                 deliver(message)
             if not new or complete:
                 break

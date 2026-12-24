@@ -594,6 +594,32 @@ class Secrets(FakeCase):
         for secret in [credentials.token, code] + texts:
             self.assertNotIn(secret, output)
 
+    def test_info_logs_name_no_sender_and_debug_logs_name_the_sender(self):
+        logger = logging.getLogger("agent_mailbox_client")
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        self.addCleanup(logger.removeHandler, handler)
+        self.addCleanup(logger.setLevel, logging.NOTSET)
+        box = self.box()
+        got = Collector()
+        box.receive(got, "robot")
+        sent = self.send("lead@owner", "robot", "a private note")["id"]
+        self.assertTrue(until(lambda: got.ids == [sent]))
+        box.ack(got.ids)
+        box.close()
+        info = [r.getMessage() for r in records if r.levelno >= logging.INFO]
+        debug = [r.getMessage() for r in records if r.levelno < logging.INFO]
+        self.assertIn(f"delivering {sent}", info)
+        for line in info:
+            self.assertNotIn("lead", line)
+            self.assertNotIn("private note", line)
+        self.assertTrue(any("lead@owner" in line for line in debug))
+        for line in debug:
+            self.assertNotIn("private note", line)
+
     def test_shutting_down_a_tls_request_keeps_its_ssl_object(self):
         import socket
         import ssl
