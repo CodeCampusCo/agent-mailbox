@@ -267,6 +267,18 @@ class Send(FakeCase):
         self.assertTrue(until(lambda: len(self.fake.mail) == 1))
         self.assertTrue(until(lambda: not os.listdir(os.path.join(state, "outbox"))))
 
+    def test_a_huge_ack_is_split_below_the_body_limit(self):
+        box = self.box()
+        sent = [self.send("lead@owner", "robot", f"m{i}")["id"] for i in range(3)]
+        box.read()
+        ids = [f"{n:016d}" for n in range(100, 20100)] + sent + sent  # about 400 KB as one body
+        self.assertEqual(box.ack(ids), 3)
+        self.assertEqual(self.unread(), 0)
+        bodies = [a["ids"] for _, p, a in self.fake.calls if p == "/api/mark_read"]
+        self.assertGreater(len(bodies), 1)
+        self.assertEqual(sorted(i for body in bodies for i in body), sorted(set(ids)))
+        self.assertEqual(box.ack([]), 0)
+
     def test_transient_refusals_keep_the_outbox_entry(self):
         state = os.path.join(self.tmp, "state")
         box = self.box(state_dir=state)

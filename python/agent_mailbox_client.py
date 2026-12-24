@@ -41,6 +41,7 @@ log.addHandler(logging.NullHandler())
 MAX_TEXT_BYTES = 16 * 1024
 MAX_RECIPIENTS = 20
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+ACK_CHUNK_BYTES = 64 * 1024  # ids per mark_read body; the server refuses bodies over 128 KiB
 FIRST_ID = "0" * 16
 SESSION_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -585,19 +586,24 @@ class Mailbox:
         ids = [ids] if isinstance(ids, str) else list(ids)
         if not all(isinstance(i, str) for i in ids):
             raise Invalid("ids are strings")
-        result = self._retrying(lambda: self._call("POST", "mark_read", body={"ids": ids}))
-        with self._lock:
-            self._acked |= set(ids)
-            self._delivered -= set(ids)
-            self._acks += 1
-            blocked = bool(self._hidden) or self._incomplete
-        if self._state:
-            self._state.remove(ids)
-        log.info("acked %d ids", len(ids))
-        if blocked:
-            self._request_drain()
-        marked = result.get("marked")
-        return marked if isinstance(marked, int) else 0
+        marked, blocked = 0, False
+        try:
+            for chunk in _ack_chunks(list(dict.fromkeys(ids))):
+                result = self._retrying(lambda: self._call("POST", "mark_read", body={"ids": chunk}))
+                with self._lock:
+                    self._acked |= set(chunk)
+                    self._delivered -= set(chunk)
+                    self._acks += 1
+                    blocked = blocked or bool(self._hidden) or self._incomplete
+                if self._state:
+                    self._state.remove(chunk)
+                log.info("acked %d ids", len(chunk))
+                count = result.get("marked")
+                marked += count if isinstance(count, int) else 0
+        finally:
+            if blocked:
+                self._request_drain()
+        return marked
 
     def unacked(self):
         """Ids handed on and not yet acked, including those an earlier process stored in state_dir."""
@@ -878,6 +884,19 @@ class Mailbox:
         if changed and value:
             log.warning("%d newer messages up to %s cannot be fetched until some fetched mail is acked",
                         value.count, value.highest_id)
+
+
+def _ack_chunks(ids):
+    """Split ids into lists whose mark_read body stays near ACK_CHUNK_BYTES. Always one list."""
+    chunk, size = [], 0
+    for item in ids:
+        length = len(json.dumps(item, ensure_ascii=True)) + 2
+        if chunk and size + length > ACK_CHUNK_BYTES:
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(item)
+        size += length
+    yield chunk
 
 
 def _shutdown(conn):
