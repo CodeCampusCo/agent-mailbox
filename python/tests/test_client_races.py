@@ -92,6 +92,34 @@ class Races(FakeCase):
         self.assertEqual((first, unacked), (ids[0], ids[:1]))
         self.assertEqual(self.box(credentials=credentials, state_dir=state).unacked(), ids[:1])
 
+    def test_an_ack_before_a_wait_connects_still_drains_at_once(self):
+        sent = [self.send("lead@owner", "robot", f"a{i}")["id"] for i in range(60)]
+        sent += [self.send("one@owner", "robot", f"b{i}")["id"] for i in range(41)]
+        for message in self.fake.mail:
+            message["seen"].add("robot@owner")
+        self.fake.hold = 5
+        box = self.box()
+        got = Collector()
+        waits, connecting, go = [0], threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def before(route):
+            if route == "wait":
+                waits[0] += 1
+                if waits[0] == 2:  # the wait after the newest id became unreachable
+                    connecting.set()
+                    go.wait(5)
+
+        hook_calls(box, before=before)
+        box.receive(got, "robot")
+        self.assertTrue(connecting.wait(5))
+        self.assertEqual(box.unreachable, amc.Unreachable(1, sent[-1]))
+        box.ack(sent[0])
+        go.set()
+        started = time.monotonic()
+        self.assertTrue(until(lambda: sent[-1] in got.ids, 4))
+        self.assertLess(time.monotonic() - started, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -138,6 +138,10 @@ class _Stopped(Exception):
     pass
 
 
+class _Interrupted(Exception):
+    """An ack asked for a drain before a wait got its socket."""
+
+
 class _Http:
     """One connection per request; http.client never follows redirects."""
 
@@ -652,11 +656,17 @@ class Mailbox:
                 raise _Stopped
             self._conn = conn
 
+    def _track_wait(self, conn):
+        with self._lock:
+            if conn is not None and self._interrupted:
+                raise _Interrupted
+        self._track(conn)
+
     def _request_drain(self):
         with self._lock:
             self._interrupted = True
+            self._wake.set()
             conn = self._conn
-        self._wake.set()
         _shutdown(conn)
 
     def _run(self, session, deliver, on_state, on_end):
@@ -697,6 +707,8 @@ class Mailbox:
                         need_drain = False
                         report("ok")
                         failures = 0
+                    if self._wake.is_set():  # an ack asked for a drain since the last one
+                        continue
                     pending = self._wait(session, cursor)
                     report("ok")
                     failures = 0
@@ -704,6 +716,8 @@ class Mailbox:
                         highest, seen, complete = self._drain(deliver)
                         self._after_wait(pending, seen, complete)
                         cursor = max([cursor, highest] + pending)
+                except _Interrupted:
+                    need_drain = True
                 except (Offline, Updating) as error:
                     if self._stop.is_set():
                         break
@@ -736,7 +750,8 @@ class Mailbox:
 
     def _wait(self, session, cursor):
         query = {"session": session, "after": cursor, "hold": f"{self.timing.hold:g}"}
-        result = self._call("GET", "wait", query=query, read_timeout=self.timing.wait_timeout, track=self._track)
+        result = self._call("GET", "wait", query=query, read_timeout=self.timing.wait_timeout,
+                            track=self._track_wait)
         pending = result.get("pending")
         if not isinstance(pending, list):
             raise Offline("could not read the mailbox server's response")
