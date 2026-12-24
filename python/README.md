@@ -16,7 +16,7 @@ follow [docs/client-behaviour.md](https://github.com/CodeCampusCo/agent-mailbox/
 For now the client is shared as a wheel and as a single file. Either install the wheel:
 
 ```sh
-python3 -m pip install agent_mailbox_client-0.1.0-py3-none-any.whl
+python3 -m pip install agent_mailbox_client-<version>-py3-none-any.whl
 ```
 
 or copy `agent_mailbox_client.py` into your project. To build the wheel and sdist from this folder:
