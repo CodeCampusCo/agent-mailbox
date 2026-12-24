@@ -82,6 +82,21 @@ class Login(FakeCase):
         self.assertEqual(amc.Credentials.load(path).token, "old")
         self.assertEqual(os.listdir(self.tmp), ["robot.json"])
 
+    def test_atomic_writes_fsync_the_folder_after_the_rename(self):
+        synced, real_fsync, real_replace = [], os.fsync, os.replace
+
+        def fsync(fd):
+            synced.append("folder" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            real_fsync(fd)
+
+        def replace(*args):
+            synced.append("rename")
+            real_replace(*args)
+
+        with mock.patch.object(amc.os, "fsync", fsync), mock.patch.object(amc.os, "replace", replace):
+            amc.Credentials(self.fake.url, "robot@owner", "t").save(os.path.join(self.tmp, "robot.json"))
+        self.assertEqual(synced, ["file", "rename", "folder"])
+
     def test_http_is_refused_outside_localhost_and_only_origins_are_accepted(self):
         for url in ("http://example.com", "http://10.0.0.1:8080", "ftp://localhost", "https://h/path",
                     "https://user@h", "https://h?q", "https://h#f", "localhost", "", None, "https://h:0"):
