@@ -436,6 +436,7 @@ class Mailbox:
         self._state = _State(state_dir, credentials.address) if state_dir is not None else None
         self._lock = threading.Lock()
         self._delivered = set(self._state.delivered) if self._state else set()
+        self._acked = set()  # acked ids a read may still return; pruned by a complete read
         self._hidden = set()
         self._unreachable = None
         self._thread = None
@@ -535,6 +536,7 @@ class Mailbox:
             raise Invalid("ids are strings")
         result = self._retrying(lambda: self._call("POST", "mark_read", body={"ids": ids}))
         with self._lock:
+            self._acked |= set(ids)
             self._delivered -= set(ids)
             hidden = bool(self._hidden)
         if self._state:
@@ -739,12 +741,13 @@ class Mailbox:
                 for message in messages:
                     highest = max(highest, message.id)
                     seen.add(message.id)
-                    if message.id not in self._delivered:
+                    if message.id not in self._delivered and message.id not in self._acked:
                         self._delivered.add(message.id)
                         new.append(message)
                 self._hidden -= seen
                 if complete:
                     self._hidden.clear()
+                    self._acked &= seen
             if new:
                 if self._state:
                     self._state.add(m.id for m in new)
@@ -761,12 +764,12 @@ class Mailbox:
     def _after_wait(self, pending, seen, complete):
         with self._lock:
             if not complete:
-                self._hidden |= set(pending) - seen - self._delivered
+                self._hidden |= set(pending) - seen - self._delivered - self._acked
         self._update_unreachable()
 
     def _update_unreachable(self):
         with self._lock:
-            hidden = self._hidden - self._delivered
+            hidden = self._hidden - self._delivered - self._acked
             self._hidden = hidden
             value = Unreachable(len(hidden), max(hidden)) if hidden else None
             changed, self._unreachable = value != self._unreachable, value
