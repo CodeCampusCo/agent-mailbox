@@ -178,6 +178,18 @@ class Errors(FakeCase):
         with self.assertRaises(amc.Offline):
             box.list()
 
+    def test_an_error_code_carrying_a_secret_or_odd_characters_is_dropped(self):
+        server = StatusServer()
+        self.addCleanup(server.stop)
+        box = amc.Mailbox(amc.Credentials(server.url, "robot@owner", "plainsecret"), timing=FAST)
+        for code in ("plainsecret", "token plainsecret", "Bearer plainsecret", "x" * 65, "bad\ncode"):
+            server.reply = 418, json.dumps({"error": code}).encode(), {}
+            with self.assertRaises(amc.Refused, msg=code) as caught:
+                box.list()
+            self.assertIsNone(caught.exception.code, msg=code)
+            self.assertNotIn("plainsecret", str(caught.exception))
+            self.assertIn("HTTP 418", str(caught.exception))
+
     def test_backoff_stays_within_its_caps(self):
         timing = amc.Timing()
         self.assertEqual((timing.hold, timing.wait_timeout, timing.read_batch, timing.close_timeout), (50, 55, 100, 2))

@@ -44,6 +44,7 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 FIRST_ID = "0" * 16
 SESSION_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+ERROR_CODE_RE = re.compile(r"[a-z_]{1,64}")
 USER_AGENT = "agent-mailbox-client/" + __version__
 
 
@@ -208,7 +209,9 @@ class _Http:
 def _error(status, result, route, secrets):
     code = message = None
     if isinstance(result, dict):
-        code = result.get("error") if isinstance(result.get("error"), str) else None
+        code = result.get("error")
+        if not isinstance(code, str) or not ERROR_CODE_RE.fullmatch(code) or redact(code, secrets) != code:
+            code = None  # only a plain code goes into an error, never anything carrying a secret
         message = result.get("message") if isinstance(result.get("message"), str) else None
     if message is not None:
         message = redact(message, secrets)[:500]
