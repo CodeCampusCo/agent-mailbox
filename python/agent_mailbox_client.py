@@ -638,7 +638,7 @@ class Mailbox:
             self._thread = threading.Thread(target=self._run, args=(session, deliver, on_state, on_end),
                                             name="agent-mailbox-receive", daemon=True)
             stop = self._stop
-        self._thread.start()
+            self._thread.start()  # inside the lock, so a concurrent call sees it alive
         return stop
 
     def stop(self):

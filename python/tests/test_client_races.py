@@ -3,6 +3,7 @@ import os
 import threading
 import time
 import unittest
+from unittest import mock
 
 from support import FAST, Collector, FakeCase, amc, until
 
@@ -163,6 +164,34 @@ class Races(FakeCase):
         self.assertEqual(len(self.fake.mail), 1)
         self.assertEqual(states, ["ok"])  # from the join, before close()
         self.assertEqual(self.calls("read") + self.calls("wait"), 0)
+
+    def test_two_concurrent_receive_calls_give_one_loop_and_a_clear_error(self):
+        box = self.box()
+        real = threading.Thread
+
+        class SlowStart(real):
+            def start(self):
+                if self.name == "agent-mailbox-receive":
+                    time.sleep(0.3)  # widen the window between the check and the start
+                super().start()
+
+        errors = []
+
+        def call():
+            try:
+                box.receive(Collector(), "robot")
+            except Exception as error:
+                errors.append(error)
+
+        with mock.patch.object(threading, "Thread", SlowStart):
+            callers = [real(target=call) for _ in range(2)]
+            for caller in callers:
+                caller.start()
+            for caller in callers:
+                caller.join(5)
+        self.assertEqual([type(e) for e in errors], [RuntimeError])
+        self.assertIn("already has a receive loop", str(errors[0]))
+        self.assertEqual(len([t for t in threading.enumerate() if t.name == "agent-mailbox-receive"]), 1)
 
 
 if __name__ == "__main__":
