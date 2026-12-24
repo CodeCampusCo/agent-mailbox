@@ -270,10 +270,10 @@ class Credentials:
 
     def save(self, path):
         """Write {url, address, token} to `path` with mode 0600, atomically. Creates its folder 0700."""
-        path = os.fspath(path)
-        folder = os.path.dirname(os.path.abspath(path))
-        os.makedirs(folder, mode=0o700, exist_ok=True)
-        _atomic_write(path, json.dumps({"url": self.url, "address": self.address, "token": self.token}))
+        _AtomicFile(path).commit(self._json())
+
+    def _json(self):
+        return json.dumps({"url": self.url, "address": self.address, "token": self.token})
 
     @classmethod
     def load(cls, path):
@@ -289,20 +289,40 @@ class Credentials:
         return cls(server_origin(value["url"]), value["address"], value["token"])
 
 
-def _atomic_write(path, text):
-    folder, base = os.path.split(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(prefix="." + base + ".", dir=folder)  # mkstemp creates 0600
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
+class _AtomicFile:
+    """A temporary file made now next to `path` (its folder made 0700 if missing), renamed over
+    `path` by commit(). Making it first shows that `path` can be written before anything is spent."""
+
+    def __init__(self, path, make_folder=True):
+        self.path = os.path.abspath(os.fspath(path))
+        self.folder, base = os.path.split(self.path)
+        if make_folder:
+            os.makedirs(self.folder, mode=0o700, exist_ok=True)
+        self.fd, self.tmp = tempfile.mkstemp(prefix="." + base + ".", dir=self.folder)  # mkstemp creates 0600
+
+    def commit(self, text):
+        try:
+            with os.fdopen(self.fd, "w", encoding="utf-8") as f:
+                self.fd = None
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(self.tmp, self.path)
+        except BaseException:
+            self.discard()
+            raise
+        _fsync_folder(self.folder)
+
+    def discard(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-        raise
-    _fsync_folder(folder)
+            os.unlink(self.tmp)
+
+
+def _atomic_write(path, text):
+    _AtomicFile(path, make_folder=False).commit(text)
 
 
 def _fsync_folder(folder):
@@ -1074,11 +1094,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "login":
-            if os.path.exists(args.credentials) and not args.replace:
+            if os.path.lexists(args.credentials) and not args.replace:  # a broken link counts
                 raise Invalid("the credentials file exists; pass --replace to overwrite it")
+            if os.path.isdir(args.credentials) and not os.path.islink(args.credentials):
+                raise Invalid("the credentials path is a folder; name a file")
             server_origin(args.url)
-            credentials = redeem(args.url, _read_code(), args.kind, args.display_name)
-            credentials.save(args.credentials)
+            target = _AtomicFile(args.credentials)  # a folder or permission problem fails before redeem
+            try:
+                credentials = redeem(args.url, _read_code(), args.kind, args.display_name)
+                target.commit(credentials._json())
+            except BaseException:
+                target.discard()
+                raise
             _print_json({"address": credentials.address})
             return 0
         box = Mailbox(Credentials.load(args.credentials))

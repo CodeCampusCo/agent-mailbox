@@ -36,6 +36,34 @@ class Cli(FakeCase):
         self.assertIn("--replace", again.stderr)
         self.assertEqual(self.login(path=path, extra=["--replace"])[0].returncode, 0)
 
+    def test_a_path_that_cannot_be_written_fails_before_the_code_is_spent(self):
+        blocker = os.path.join(self.tmp, "a-file")
+        with open(blocker, "w", encoding="utf-8"):
+            pass
+        folder = os.path.join(self.tmp, "a-folder")
+        os.mkdir(folder)
+        for path in (os.path.join(blocker, "credentials.json"), folder):
+            result, _, code = self.login(path=path)
+            self.assertEqual(result.returncode, 1, path)
+            self.assertIn(code, self.fake.codes)
+            self.assertNotIn(code, result.stderr)
+        self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(self.calls("redeem"), 0)
+
+    def test_a_broken_link_at_the_destination_needs_replace(self):
+        path, missing = os.path.join(self.tmp, "credentials.json"), os.path.join(self.tmp, "gone", "target.json")
+        os.symlink(missing, path)
+        result, _, code = self.login(path=path)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--replace", result.stderr)
+        self.assertIn(code, self.fake.codes)
+        self.assertTrue(os.path.islink(path))
+        result, _, _ = self.login(path=path, extra=["--replace"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.islink(path))
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertFalse(os.path.lexists(missing))
+
     def test_the_code_is_never_taken_from_argv(self):
         code = self.code("robot@owner")
         path = os.path.join(self.tmp, "c.json")
