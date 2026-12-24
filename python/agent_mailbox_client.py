@@ -461,7 +461,8 @@ class Mailbox:
         self._http = _Http(credentials.url)
         self._state = _State(state_dir, credentials.address) if state_dir is not None else None
         self._lock = threading.Lock()
-        self._delivered = set(self._state.delivered) if self._state else set()
+        self._delivered = set(self._state.delivered) if self._state else set()  # handed on, not acked
+        self._queued = set()  # fetched and queued for the handler or consumer, not handed on yet
         self._acked = set()  # acked ids a read may still return; pruned by a complete read
         self._hidden = set()
         self._incomplete = False  # the last drain left unread mail it could not fetch
@@ -629,7 +630,12 @@ class Mailbox:
 
     def _handing_on(self, message):
         """Record `message` as handed on, just before the handler or consumer gets it."""
-        if self._state:
+        with self._lock:
+            self._queued.discard(message.id)
+            acked = message.id in self._acked
+            if not acked:
+                self._delivered.add(message.id)
+        if self._state and not acked:
             self._state.add([message.id])
 
     def _not_handed(self, messages):
@@ -639,6 +645,7 @@ class Mailbox:
         if not ids:
             return
         with self._lock:
+            self._queued -= ids
             self._delivered -= ids
         if self._state:
             self._state.remove(ids)
@@ -820,8 +827,9 @@ class Mailbox:
                 for message in messages:
                     highest = max(highest, message.id)
                     seen.add(message.id)
-                    if message.id not in self._delivered and message.id not in self._acked:
-                        self._delivered.add(message.id)
+                    if (message.id not in self._delivered and message.id not in self._queued
+                            and message.id not in self._acked):
+                        self._queued.add(message.id)
                         new.append(message)
                 self._hidden -= seen
                 self._incomplete = not complete
@@ -844,12 +852,12 @@ class Mailbox:
     def _after_wait(self, pending, seen, complete):
         with self._lock:
             if not complete:
-                self._hidden |= set(pending) - seen - self._delivered - self._acked
+                self._hidden |= set(pending) - seen - self._delivered - self._queued - self._acked
         self._update_unreachable()
 
     def _update_unreachable(self):
         with self._lock:
-            hidden = self._hidden - self._delivered - self._acked
+            hidden = self._hidden - self._delivered - self._queued - self._acked
             self._hidden = hidden
             value = Unreachable(len(hidden), max(hidden)) if hidden else None
             changed, self._unreachable = value != self._unreachable, value
@@ -952,6 +960,8 @@ class AsyncMailbox:
                     return
                 if box._state:
                     await self._hand_on(item)
+                else:
+                    box._handing_on(item)
                 yield item
         finally:
             finished = True

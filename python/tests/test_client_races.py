@@ -76,6 +76,25 @@ class Races(FakeCase):
         restarted.receive(got, "robot")
         self.assertTrue(until(lambda: got.ids == ids[1:]))
 
+    def test_unacked_leaves_out_mail_still_queued_for_the_handler(self):
+        ids = [self.send("lead@owner", "robot", f"m{i}")["id"] for i in range(3)]
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def busy(message):
+            started.set()
+            release.wait(5)
+
+        box = self.box()
+        box.receive(busy, "robot")
+        self.assertTrue(started.wait(5))
+        self.assertTrue(until(lambda: self.calls("wait") >= 1))  # the other two are queued
+        self.assertEqual(box.unacked(), ids[:1])
+        box.close()
+        self.assertEqual(box.unacked(), ids[:1])
+        box.ack(box.unacked())
+        self.assertEqual([m["id"] for m in self.fake.unread("robot@owner")], ids[1:])
+
     def test_receive_again_while_the_old_handler_is_busy_delivers_its_backlog(self):
         ids = [self.send("lead@owner", "robot", f"m{i}")["id"] for i in range(3)]
         started, release = threading.Event(), threading.Event()
