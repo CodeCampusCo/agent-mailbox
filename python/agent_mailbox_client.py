@@ -33,7 +33,7 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from urllib.parse import urlencode, urlsplit
 
 __all__ = [
-    "AsyncMailbox", "Credentials", "InUse", "Invalid", "Mailbox", "MailboxError", "Message",
+    "AsyncMailbox", "Closed", "Credentials", "InUse", "Invalid", "Mailbox", "MailboxError", "Message",
     "Offline", "Refused", "Revoked", "Timing", "Unreachable", "Updating", "redeem",
 ]
 
@@ -87,6 +87,10 @@ class Invalid(MailboxError):
 class Refused(MailboxError):
     """HTTP 403, 404, 413, 429, 507 or another refusal, with the server's code and message.
     In the receive loop, 408 and 429 (from a proxy, say) back off as Offline does."""
+
+
+class Closed(MailboxError):
+    """close() was called: this Mailbox or AsyncMailbox makes no more requests. Make a new one."""
 
 
 # Settings
@@ -511,6 +515,7 @@ class Mailbox:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._conn = None
+        self._closed = False
         self._interrupted = False
         self._error = None
 
@@ -529,7 +534,12 @@ class Mailbox:
 
     # Calls
 
+    def _check_open(self):
+        if self._closed:
+            raise Closed("this mailbox is closed; make a new one")
+
     def _call(self, method, route, *, track=None, **kwargs):
+        self._check_open()
         return self._http.call(method, route, token=self.credentials.token, secrets=(self.credentials.token,),
                                timeout=kwargs.pop("timeout", self.timing.request_timeout), track=track, **kwargs)
 
@@ -557,6 +567,7 @@ class Mailbox:
         client_id = client_id if client_id is not None else str(uuid.uuid4())
         if not isinstance(client_id, str) or not client_id.strip() or len(client_id.encode("utf-16-le")) > 512:
             raise Invalid("client_id must be nonblank and at most 256 UTF-16 code units")
+        self._check_open()
         entry = {"client_id": client_id, "to": to, "text": text}
         if self._state:
             self._state.put(entry)
@@ -571,7 +582,7 @@ class Mailbox:
 
         try:
             result = self._retrying(attempt, stop)
-        except (Offline, Updating, Revoked) as error:
+        except (Offline, Updating, Revoked, Closed) as error:
             error.client_id = entry["client_id"]
             raise
         except MailboxError as error:
@@ -590,6 +601,7 @@ class Mailbox:
         return self._resend_outbox()
 
     def _resend_outbox(self, stop=None):
+        self._check_open()
         if not self._state:
             return []
         results = []
@@ -598,7 +610,7 @@ class Mailbox:
                 raise _Stopped
             try:
                 results.append(self._send(entry, stop))
-            except (Offline, Updating, Revoked):
+            except (Offline, Updating, Revoked, Closed):
                 raise
             except MailboxError as error:
                 if error.status in TRANSIENT:
@@ -709,6 +721,7 @@ class Mailbox:
     def _start(self, session, deliver, on_state, on_end=None):
         if not isinstance(session, str) or not SESSION_RE.fullmatch(session):
             raise Invalid("session is 1 to 128 characters from A-Z a-z 0-9 _ -")
+        self._check_open()
         previous = self._thread
         if previous is not None and previous.is_alive() and self._stop.is_set():
             previous.join(self.timing.close_timeout)
@@ -733,11 +746,18 @@ class Mailbox:
         _shutdown(conn)
 
     def close(self):
-        """Stop the receive loop from any thread and wait up to Timing.close_timeout for it."""
-        self.stop()
+        """Stop the receive loop from any thread and wait up to Timing.close_timeout for it.
+        Every later call that would make a request raises Closed."""
+        self._close()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(self.timing.close_timeout)
+
+    def _close(self):
+        self._stop.set()  # first, so a loop that meets Closed takes it for a stop
+        with self._lock:
+            self._closed = True
+        self.stop()
 
     def wait_stopped(self, timeout=None):
         """Block until the receive loop ends. Raises the error that ended it, if any.
@@ -975,6 +995,7 @@ class AsyncMailbox:
         return self.mailbox.address
 
     async def _run(self, fn, *args):
+        self.mailbox._check_open()  # not the executor's RuntimeError once close() shut it down
         return await asyncio.get_running_loop().run_in_executor(self._executor, fn, *args)
 
     async def send(self, to, text, client_id=None):
@@ -1041,6 +1062,9 @@ class AsyncMailbox:
                     if box.error is not None:
                         raise box.error
                     return
+                if box._closed:  # close() ran on this loop: end as the stopped receive loop would
+                    box._not_handed([item])
+                    return
                 if box._state:
                     await self._hand_on(item)
                 else:
@@ -1058,9 +1082,10 @@ class AsyncMailbox:
 
     async def close(self):
         """Stop the receive loop and wait up to Timing.close_timeout for its thread to end. The
-        wait polls on the event loop, so other tasks keep running and no executor is used."""
+        wait polls on the event loop, so other tasks keep running and no executor is used. Every
+        later call that would make a request raises Closed."""
         box = self.mailbox
-        box.stop()
+        box._close()
         thread = box._thread
         if thread is not None and thread is not threading.current_thread():
             deadline = time.monotonic() + box.timing.close_timeout

@@ -90,7 +90,8 @@ class Races(FakeCase):
         self.assertTrue(started.wait(5))
         self.assertTrue(until(lambda: self.calls("wait") >= 1))  # the other two are queued
         self.assertEqual(box.unacked(), ids[:1])
-        box.close()
+        box.stop()  # not close(): a closed Mailbox acks nothing
+        self.assertTrue(box.wait_stopped(2))
         self.assertEqual(box.unacked(), ids[:1])
         box.ack(box.unacked())
         self.assertEqual([m["id"] for m in self.fake.unread("robot@owner")], ids[1:])
@@ -108,7 +109,7 @@ class Races(FakeCase):
         box.receive(busy, "robot")
         self.assertTrue(started.wait(5))
         self.assertTrue(until(lambda: self.calls("wait") >= 1))  # the other two are queued
-        box.close()
+        box.stop()  # not close(): a closed Mailbox starts no receive loop
         got = Collector()
         waits = self.calls("wait")
         box.receive(got, "robot")

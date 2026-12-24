@@ -96,6 +96,8 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
   say "cannot reach the mailbox". The loop retries by itself.
 - `close()` stops the loop from any thread, also during a held wait, and waits up to
   `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the same without waiting.
+- `close()` is final: after it, every call that would make a request (`send`, `list`, `read`,
+  `ack`, `resend_outbox`, `receive`) raises `Closed`. After `stop()` you may call `receive` again.
 
 Delivery is at least once: a restart hands on again everything not acked, with `seen_before`
 true. Make handlers idempotent, keyed on `message.id`.
@@ -154,7 +156,8 @@ asyncio.run(main())
 Breaking out of the `async for`, or cancelling the task that runs it, stops the receive thread
 without waiting for it. `await box.close()`, which `async with` calls on exit, also waits up to
 `Timing.close_timeout` (2 s) for that thread to end. It waits by polling on the event loop, so
-other tasks keep running. `Revoked` and `InUse` are raised from the iteration. The owner's spoken commands go out with
+other tasks keep running. After it, the calls and `messages` raise `Closed`. `Revoked` and `InUse`
+are raised from the iteration. The owner's spoken commands go out with
 `await box.send(...)`.
 
 ## Errors
@@ -169,6 +172,7 @@ All are subclasses of `MailboxError`, with `.status` (HTTP) and `.code` (the ser
 | `Updating` | 503 `updating` | try again in a few minutes |
 | `Invalid` | 400, or a request the client refuses to send | fix the request |
 | `Refused` | 403, 404, 413, 429, 507 | read `.code` (`unknown_address`, `recipient_full`, ...) |
+| `Closed` | a call after `close()` | make a new `Mailbox` or `AsyncMailbox` |
 
 A failed send's `Offline`, `Updating` or `Revoked`, or its `Refused` with status 408, 429 or 507,
 carries `.client_id`, so you can retry it once. In the receive loop, a 408 or 429 (from a proxy, say)
