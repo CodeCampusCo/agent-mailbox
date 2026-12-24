@@ -46,6 +46,8 @@ SESSION_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 ERROR_CODE_RE = re.compile(r"[a-z_]{1,64}")
 USER_AGENT = "agent-mailbox-client/" + __version__
+TRANSIENT = (408, 429, 507)  # refusals that may pass later: the outbox keeps the entry
+LOOP_RETRY = (408, 429)  # refusals the receive loop backs off from as if offline
 
 
 # Errors
@@ -80,7 +82,8 @@ class Invalid(MailboxError):
 
 
 class Refused(MailboxError):
-    """HTTP 403, 404, 413, 429, 507 or another refusal, with the server's code and message."""
+    """HTTP 403, 404, 413, 429, 507 or another refusal, with the server's code and message.
+    In the receive loop, 408 and 429 (from a proxy, say) back off as Offline does."""
 
 
 # Settings
@@ -532,8 +535,10 @@ class Mailbox:
         except (Offline, Updating, Revoked) as error:
             error.client_id = entry["client_id"]
             raise
-        except MailboxError:
-            if self._state:
+        except MailboxError as error:
+            if error.status in TRANSIENT:  # kept in the outbox for a later resend
+                error.client_id = entry["client_id"]
+            elif self._state:
                 self._state.drop(entry["client_id"])
             raise
         if self._state:
@@ -557,7 +562,10 @@ class Mailbox:
             except (Offline, Updating, Revoked):
                 raise
             except MailboxError as error:
-                log.warning("dropped an outbox entry the server refused: %s", error.code)
+                if error.status in TRANSIENT:
+                    log.warning("kept an outbox entry the server refused for now: %s", error.code)
+                else:
+                    log.warning("dropped an outbox entry the server refused: %s", error.code)
         return results
 
     def list(self):
@@ -773,7 +781,9 @@ class Mailbox:
                         cursor = max([cursor, highest] + pending)
                 except _Interrupted:
                     need_drain = True
-                except (Offline, Updating) as error:
+                except (Offline, Updating, Refused) as error:
+                    if isinstance(error, Refused) and error.status not in LOOP_RETRY:
+                        raise
                     if self._stop.is_set():
                         break
                     need_drain = True

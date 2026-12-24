@@ -267,6 +267,27 @@ class Send(FakeCase):
         self.assertTrue(until(lambda: len(self.fake.mail) == 1))
         self.assertTrue(until(lambda: not os.listdir(os.path.join(state, "outbox"))))
 
+    def test_transient_refusals_keep_the_outbox_entry(self):
+        state = os.path.join(self.tmp, "state")
+        box = self.box(state_dir=state)
+        outbox = os.path.join(state, "outbox")
+        self.fake.storage_full = True
+        with self.assertRaises(amc.Refused) as full:
+            box.send("one", "first")
+        self.assertEqual((full.exception.status, len(os.listdir(outbox))), (507, 1))
+        self.fake.storage_full, self.fake.daily_limit = False, 0
+        with self.assertRaises(amc.Refused) as limit:
+            box.send("one", "second")
+        self.assertEqual((limit.exception.status, len(os.listdir(outbox))), (429, 2))
+        self.assertEqual(box.resend_outbox(), [])  # still refused: both kept
+        self.assertEqual(len(os.listdir(outbox)), 2)
+        self.fake.daily_limit = 2000
+        self.assertEqual(len(box.resend_outbox()), 2)
+        self.assertEqual(sorted(m["text"] for m in self.fake.mail), ["first", "second"])
+        self.assertEqual({a["client_id"] for _, p, a in self.fake.calls if p == "/api/send"},
+                         {full.exception.client_id, limit.exception.client_id})
+        self.assertEqual(os.listdir(outbox), [])
+
     def test_a_send_answer_without_an_id_is_an_error_and_keeps_the_outbox_entry(self):
         server = StatusServer()
         self.addCleanup(server.stop)
@@ -487,6 +508,24 @@ class Receive(FakeCase):
             box.receive(Collector(), "robot")
         with self.assertRaises(amc.Invalid):
             self.box().receive(Collector(), "bad key")
+
+    def test_a_proxy_408_or_429_in_the_loop_backs_off_instead_of_ending_it(self):
+        box = self.box()
+        original, refusals = box._call, [408, 429]
+
+        def call(method, route, **kwargs):
+            if route == "wait" and refusals:
+                raise amc.Refused("refused", status=refusals.pop(0))
+            return original(method, route, **kwargs)
+
+        box._call = call
+        got, states = Collector(), []
+        box.receive(got, "robot", on_state=states.append)
+        self.assertTrue(until(lambda: not refusals and self.calls("wait") >= 1))
+        sent = self.send("lead@owner", "robot", "after the refusals")["id"]
+        self.assertTrue(until(lambda: got.ids == [sent]))
+        self.assertIsNone(box.error)
+        self.assertIn("offline", states)
 
 
 class Secrets(FakeCase):
