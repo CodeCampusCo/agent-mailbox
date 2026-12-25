@@ -295,3 +295,62 @@ final class CloseTests: FakeCase {
         _ = await assertKind(.closed) { _ = try await mailbox.list() }
     }
 }
+
+final class CancelTests: FakeCase {
+    /// Runs `body` on a task, cancels it once its request reached the hanging server, and
+    /// returns what the task threw.
+    func cancelInFlight(_ server: URL, _ body: @escaping @Sendable () async throws -> Void) async throws -> Error? {
+        let before = try fake.command("silent_count", ["url": server.absoluteString]) as! Int
+        let task = Task { () -> Error? in
+            do {
+                try await body()
+                return nil
+            } catch {
+                return error
+            }
+        }
+        let connected = try await until {
+            try (self.fake.command("silent_count", ["url": server.absoluteString]) as! Int) > before
+        }
+        XCTAssertTrue(connected)
+        let started = Date()
+        task.cancel()
+        let error = await task.value
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+        return error
+    }
+
+    func testCancellingTheCallerOfEveryCallThrowsCancellationError() async throws {
+        let server = try fake.silent()
+        var timing = fastTiming()
+        timing.requestTimeout = 30
+        let mailbox = try Mailbox(credentials: Credentials(url: server, address: "robot@owner", token: "t"), timing: timing)
+        mailboxes.append(mailbox)
+        let calls: [(String, @Sendable () async throws -> Void)] = [
+            ("list", { _ = try await mailbox.list() }),
+            ("read", { _ = try await mailbox.read() }),
+            ("send", { _ = try await mailbox.send(to: ["one"], text: "t") }),
+            ("ack", { _ = try await mailbox.ack(["0000000000000001"]) }),
+            ("redeem", { _ = try await redeem(url: server, code: "c", kind: "robot") }),
+        ]
+        for (name, call) in calls {
+            let error = try await cancelInFlight(server, call)
+            XCTAssertTrue(error is CancellationError, "\(name) threw \(String(describing: error))")
+        }
+    }
+
+    func testACallFromAnAlreadyCancelledTaskThrowsCancellationError() async throws {
+        let mailbox = try await box()
+        let task = Task { () -> Error? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                _ = try await mailbox.read()
+                return nil
+            } catch {
+                return error
+            }
+        }
+        let error = await task.value
+        XCTAssertTrue(error is CancellationError, "read threw \(String(describing: error))")
+    }
+}

@@ -116,6 +116,7 @@ final class Transport: @unchecked Sendable {
 
     /// Makes one request and returns the JSON object of a 200 answer, or throws a MailboxError.
     /// `track` sees the request's handle before anything is sent; its errors pass through as they are.
+    /// Throws CancellationError when the calling task is cancelled before the request completes.
     func call(_ request: Request, track: Tracker? = nil) async throws -> [String: Any] {
         guard var parts = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
             throw MailboxError(.invalid, "use the mailbox server's HTTP or HTTPS origin")
@@ -142,7 +143,17 @@ final class Transport: @unchecked Sendable {
         let handle = RequestHandle()
         try track?(handle)
         defer { try? track?(nil) }
-        let (data, response) = try await perform(urlRequest, handle: handle)
+        let data: Data
+        let response: HTTPURLResponse
+        do {
+            (data, response) = try await perform(urlRequest, handle: handle)
+        } catch {
+            // Cancelling the caller's task cancels its request: say so, not offline or closed.
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw error
+        }
         if data.count > maxResponseBytes {
             throw MailboxError(.offline, "the mailbox server's response is too large")
         }

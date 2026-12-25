@@ -119,6 +119,9 @@ is final: after it no request leaves, and every call that would make one throws 
 not suspend, so cancelling its caller cannot cut it short. A `Mailbox` released with no loop
 running closes itself.
 
+Cancelling the task that awaits `redeem`, `send`, `list`, `read` or `ack` ends its request and the
+call throws `CancellationError`.
+
 ### More than 100 fetched, unread messages
 
 The server returns at most 100 messages per read, never-fetched first. If more than 100 unread
