@@ -321,7 +321,10 @@ final class SecretTests: FakeCase {
         try fake.command("revoke", ["token": credentials.token])
         let ended = await until(3) { consumer.isFinished }
         XCTAssertTrue(ended)
-        errors.append(consumer.error!)
+        guard let error = consumer.error else {
+            return XCTFail("the loop ended without an error")
+        }
+        errors.append(error)
         var output = lines.all.joined(separator: "\n")
         output += errors.map { "\($0)\(String(reflecting: $0))\($0.localizedDescription)" }.joined()
         output += String(describing: credentials) + String(reflecting: credentials)

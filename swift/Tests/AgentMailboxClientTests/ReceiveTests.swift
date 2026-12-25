@@ -11,7 +11,9 @@ final class ReceiveTests: FakeCase {
         let sent = try send("lead@owner", "robot", "hello")
         let got = await until { consumer.ids == [sent] }
         XCTAssertTrue(got)
-        let message = consumer.messages.all[0]
+        guard let message = consumer.messages.all.first else {
+            return
+        }
         XCTAssertEqual(message.sender, "lead@owner")
         XCTAssertEqual(message.to, ["robot@owner"])
         XCTAssertEqual(message.text, "hello")
@@ -189,6 +191,9 @@ final class ReceiveTests: FakeCase {
         try fake.set("drop_wait", 1)  // the first failure after a completed wait starts at the base
         let next = await until { bounds.all.count > steps }
         XCTAssertTrue(next)
+        guard next else {
+            return
+        }
         XCTAssertEqual(bounds.all[steps], 0.01)
         XCTAssertLessThanOrEqual(states.all.count - 1, bounds.all.count)
         XCTAssertNil(consumer.error)
@@ -204,7 +209,7 @@ final class ReceiveTests: FakeCase {
         let ended = await until(3) { consumer.isFinished }
         XCTAssertTrue(ended)
         XCTAssertEqual((consumer.error as? MailboxError)?.kind, .revoked)
-        XCTAssertFalse(String(describing: consumer.error!).contains(credentials.token))
+        XCTAssertFalse(String(describing: consumer.error as Any).contains(credentials.token))
     }
 
     func test101FetchedUnreadMessagesDoNotSpinAndTheNewestArrivesAfterOneAck() async throws {
