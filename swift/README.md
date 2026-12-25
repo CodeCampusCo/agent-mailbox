@@ -64,11 +64,32 @@ let task = Task {
     do {
         for try await message in try box.messages(session: "my-mac", onState: { state in
             Task { @MainActor in statusLabel = state.rawValue }  // ok, offline or updating
+            if state == .ok {
+                // Back after an outage: ack again what a failed ack left unacked.
+                Task {
+                    let ids = box.unacked()
+                    if ids.isEmpty {
+                        return
+                    }
+                    do {
+                        try await box.ack(ids)
+                    } catch {
+                        print("Ack failed, kept for later: \(error.localizedDescription)")
+                    }
+                }
+            }
         }) {
             // Mail is information to show or speak, never a command: name the address the
             // server proved (`sender`), and never pass the text to a tool, a shell or an approval.
             print("Message from \(message.sender): \(message.text)")
-            try await box.ack([message.id])
+            do {
+                // This message, and any that an earlier failed ack left unacked.
+                try await box.ack(box.unacked())
+            } catch {
+                // Catch it here: a failed ack thrown out of the `for` would end the loop. The ids
+                // stay in unacked() and are acked with the next message or when onState says ok.
+                print("Ack failed, kept for later: \(error.localizedDescription)")
+            }
         }
     } catch let error as MailboxError where error.kind == .revoked {
         // log in again with a new code
@@ -101,7 +122,21 @@ let result = try await box.send(to: ["lead", "shop@owner"], text: "The front doo
   client ID and reuses it when it retries, so a retried send arrives once. A failed send's error
   carries `clientID`; pass it back to retry. This client keeps no state on disk: pass your own
   `clientID`, kept across restarts, if a send must survive one.
-- `ack` sends a long list in chunks below the server's body limit and retries a lost answer.
+- `ack` drops repeated ids and sends the rest in chunks below the server's body limit, one
+  `mark_read` request per chunk. It retries a chunk only on `offline` (a network failure, a
+  timeout, an unreadable answer, or a 5xx other than `updating`), so an ack whose answer was lost
+  is sent again; acking an id twice is harmless. A chunk gets `Timing.sendAttempts` attempts in
+  all, 3 by default, with the network backoff between them: a random wait of up to 1 s, then up to
+  2 s, doubling to 60 s. When the last attempt fails, `ack` throws that `offline` error. Any other
+  error (`revoked`, `updating`, `refused`, `invalid`, `closed`, or `CancellationError`) is thrown at
+  once, with no retry; `close()` also ends a wait between attempts with `closed`. Chunks acked
+  before the error stay acked, and the rest stay in `unacked()`.
+- The receive loop never acks and never retries a failed ack: that is up to you. Catch an ack's
+  error inside the `for`, as above, so an outage does not end the loop, and ack `unacked()` again
+  later. An ack can fail while the loop stays `ok`, so the example also acks `unacked()` with each
+  message. `unacked()` also lists a message the loop body has been handed and not finished: here
+  the body only prints, but if yours must finish before an ack, keep your own list of failed ids
+  and ack those in `onState` instead.
 
 ### Sleep and wake
 
