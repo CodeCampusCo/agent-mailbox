@@ -357,3 +357,40 @@ final class SecretTests: FakeCase {
         }
     }
 }
+
+/// close() sets `closed` first and reaches the inbox later. These tests stop it in between, by
+/// setting `closed` alone, and check that no message is handed on from that point.
+final class InboxTests: XCTestCase {
+    let id = "0000000000000001"
+
+    func parts() throws -> (Mailbox, Inbox, Message) {
+        let credentials = try Credentials(url: URL(string: "http://127.0.0.1:9")!, address: "robot@owner", token: "t")
+        let mailbox = try Mailbox(credentials: credentials)
+        let message = try Message(json: ["id": id, "from": "lead@owner", "text": "t"])
+        _ = mailbox.core.withLock { $0.queued.insert(id) }  // as the drain does before it delivers
+        return (mailbox, Inbox(mailbox: mailbox), message)
+    }
+
+    func testADeliveryToAWaitingConsumerAfterCloseBeganIsNotHandedOn() async throws {
+        let (mailbox, inbox, message) = try parts()
+        let task = Task { try await inbox.next() }
+        let waiting = await until { inbox.isWaiting }
+        XCTAssertTrue(waiting)
+        mailbox.core.withLock { $0.closed = true }
+        inbox.deliver(message)
+        let got = try await task.value
+        XCTAssertNil(got)
+        XCTAssertEqual(mailbox.unacked(), [])
+        XCTAssertFalse(mailbox.core.withLock { $0.queued.contains(id) })
+    }
+
+    func testAQueuedMessageIsNotHandedOnAfterCloseBegan() async throws {
+        let (mailbox, inbox, message) = try parts()
+        inbox.deliver(message)  // nobody waits: it is queued
+        mailbox.core.withLock { $0.closed = true }
+        let got = try await inbox.next()
+        XCTAssertNil(got)
+        XCTAssertEqual(mailbox.unacked(), [])
+        XCTAssertFalse(mailbox.core.withLock { $0.queued.contains(id) })
+    }
+}

@@ -51,7 +51,7 @@ final class Receiver: Sendable {
 }
 
 /// Messages the loop fetched, queued for the consumer. A message counts as handed on only when
-/// `next()` returns it.
+/// `next()` returns it. Lock order: the inbox lock, then the Mailbox's core lock, never the reverse.
 final class Inbox: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer: [Message] = []
@@ -74,13 +74,36 @@ final class Inbox: @unchecked Sendable {
         }
         if let waiter {
             self.waiter = nil
+            // Under the inbox lock, so cancel() cannot pass between the check and the hand-on.
+            if mailbox.handingOn(message) {
+                lock.unlock()
+                waiter.resume(returning: message)
+                return
+            }
+            let left = cancelLocked()  // close() ran and has not reached cancel() yet: end as it will
             lock.unlock()
-            mailbox.handingOn(message)
-            waiter.resume(returning: message)
+            mailbox.notHanded([message] + left)
+            waiter.resume(returning: nil)
             return
         }
         buffer.append(message)
         lock.unlock()
+    }
+
+    /// Marks the inbox cancelled and returns what was queued. Call with the lock held.
+    private func cancelLocked() -> [Message] {
+        cancelled = true
+        let left = buffer
+        buffer = []
+        failure = nil
+        return left
+    }
+
+    /// Whether the consumer waits in `next()`, for the tests.
+    var isWaiting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiter != nil
     }
 
     /// The loop ended, with an error or not.
@@ -114,10 +137,7 @@ final class Inbox: @unchecked Sendable {
             lock.unlock()
             return
         }
-        cancelled = true
-        let left = buffer
-        buffer = []
-        failure = nil
+        let left = cancelLocked()
         let waiter = self.waiter
         self.waiter = nil
         lock.unlock()
@@ -129,10 +149,18 @@ final class Inbox: @unchecked Sendable {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Message?, Error>) in
             lock.lock()
             if !cancelled && !buffer.isEmpty {
-                let message = buffer.removeFirst()
+                let message = buffer[0]
+                // Under the inbox lock, so cancel() cannot pass between the check and the hand-on.
+                if mailbox.handingOn(message) {
+                    buffer.removeFirst()
+                    lock.unlock()
+                    continuation.resume(returning: message)
+                    return
+                }
+                let left = cancelLocked()  // close() ran and has not reached cancel() yet
                 lock.unlock()
-                mailbox.handingOn(message)
-                continuation.resume(returning: message)
+                mailbox.notHanded(left)
+                continuation.resume(returning: nil)
                 return
             }
             if cancelled || ended {
@@ -211,13 +239,18 @@ extension Mailbox {
         }
     }
 
-    /// Record `message` as handed on, just before the consumer gets it.
-    func handingOn(_ message: Message) {
+    /// Record `message` as handed on, just before the consumer gets it, unless close() ran: then
+    /// it returns false and records nothing. The inbox calls it with its own lock held.
+    func handingOn(_ message: Message) -> Bool {
         core.withLock { c in
+            if c.closed {
+                return false
+            }
             c.queued.remove(message.id)
             if !c.acked.contains(message.id) {
                 c.delivered.insert(message.id)
             }
+            return true
         }
     }
 
