@@ -1,0 +1,524 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// The messages of a receive loop, as an AsyncSequence. Iterate it from one task.
+///
+/// The loop runs from the moment `messages(session:onState:)` returns. It stops when the
+/// iteration ends early (break, or cancelling the task that iterates), when this value and its
+/// iterator are gone, or on `close()`. `revoked`, `inUse` and other errors that end the loop are
+/// thrown from the iteration.
+public struct Messages: AsyncSequence, Sendable {
+    public typealias Element = Message
+
+    let receiver: Receiver
+
+    public func makeAsyncIterator() -> Iterator {
+        Iterator(receiver: receiver)
+    }
+
+    public struct Iterator: AsyncIteratorProtocol, Sendable {
+        let receiver: Receiver
+
+        public mutating func next() async throws -> Message? {
+            try await receiver.next()
+        }
+    }
+}
+
+/// Owned by a Messages value and its iterators: when the last of them goes, the loop stops.
+final class Receiver: Sendable {
+    let mailbox: Mailbox
+    let run: Run
+
+    init(mailbox: Mailbox, run: Run) {
+        self.mailbox = mailbox
+        self.run = run
+    }
+
+    deinit {
+        mailbox.stop(run)
+    }
+
+    func next() async throws -> Message? {
+        try await withTaskCancellationHandler {
+            try await run.inbox.next()
+        } onCancel: {
+            mailbox.stop(run)
+        }
+    }
+}
+
+/// Messages the loop fetched, queued for the consumer. A message counts as handed on only when
+/// `next()` returns it.
+final class Inbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer: [Message] = []
+    private var waiter: CheckedContinuation<Message?, Error>?
+    private var ended = false  // the loop ended: what is queued is still handed on, then `failure`
+    private var cancelled = false  // the consumer stopped or close() ran: nothing more is handed on
+    private var failure: MailboxError?
+    private unowned let mailbox: Mailbox
+
+    init(mailbox: Mailbox) {
+        self.mailbox = mailbox
+    }
+
+    func deliver(_ message: Message) {
+        lock.lock()
+        if cancelled || ended {
+            lock.unlock()
+            mailbox.notHanded([message])
+            return
+        }
+        if let waiter {
+            self.waiter = nil
+            lock.unlock()
+            mailbox.handingOn(message)
+            waiter.resume(returning: message)
+            return
+        }
+        buffer.append(message)
+        lock.unlock()
+    }
+
+    /// The loop ended, with an error or not.
+    func end(_ error: MailboxError?) {
+        lock.lock()
+        if ended || cancelled {
+            lock.unlock()
+            return
+        }
+        ended = true
+        failure = error
+        let waiter = buffer.isEmpty ? self.waiter : nil
+        if waiter != nil {
+            self.waiter = nil
+            failure = nil
+        }
+        lock.unlock()
+        if let waiter {
+            if let error {
+                waiter.resume(throwing: error)
+            } else {
+                waiter.resume(returning: nil)
+            }
+        }
+    }
+
+    /// The consumer stopped or close() ran: give back what is queued and end the iteration.
+    func cancel() {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        cancelled = true
+        let left = buffer
+        buffer = []
+        failure = nil
+        let waiter = self.waiter
+        self.waiter = nil
+        lock.unlock()
+        mailbox.notHanded(left)
+        waiter?.resume(returning: nil)
+    }
+
+    func next() async throws -> Message? {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Message?, Error>) in
+            lock.lock()
+            if !cancelled && !buffer.isEmpty {
+                let message = buffer.removeFirst()
+                lock.unlock()
+                mailbox.handingOn(message)
+                continuation.resume(returning: message)
+                return
+            }
+            if cancelled || ended {
+                let error = failure
+                failure = nil
+                lock.unlock()
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+                return
+            }
+            if waiter != nil {
+                lock.unlock()
+                continuation.resume(throwing: MailboxError(.invalid, "iterate the messages from one task at a time"))
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+        }
+    }
+}
+
+extension Mailbox {
+    /// Starts the receive loop and returns its messages.
+    ///
+    /// `session` is a fixed key, one per install (1 to 128 characters from A-Z a-z 0-9 _ -), so
+    /// a restart rejoins its own lease at once. The client never forces a join: another receiver
+    /// holding the address ends the loop with `inUse`. `onState` is called on the loop's own task
+    /// with each change to ok, offline or updating. One loop per Mailbox at a time.
+    public func messages(session: String,
+                         onState: (@Sendable (ConnectionState) -> Void)? = nil) throws -> Messages {
+        let scalars = session.unicodeScalars
+        let allowed = (1...128).contains(scalars.count) && scalars.allSatisfy {
+            ("A"..."Z").contains($0) || ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "-"
+        }
+        if !allowed {
+            throw MailboxError(.invalid, "session is 1 to 128 characters from A-Z a-z 0-9 _ -")
+        }
+        let run = try core.withLock { c -> Run in
+            if c.closed {
+                throw MailboxError.closed
+            }
+            if c.current?.stopped == false {
+                throw MailboxError(.invalid, "this Mailbox already has a receive loop")
+            }
+            c.runs += 1
+            let run = Run(id: c.runs, inbox: Inbox(mailbox: self))
+            c.current = RunState(run: run)
+            return run
+        }
+        Task.detached { [self] in
+            await self.receive(run, session: session, onState: onState)
+        }
+        return Messages(receiver: Receiver(mailbox: self, run: run))
+    }
+
+    /// Stops this run's loop without waiting; what is queued goes back.
+    func stop(_ run: Run) {
+        let tracked = core.withLock { c -> RequestHandle? in
+            guard c.current?.run === run else {
+                return nil
+            }
+            c.current?.stopped = true
+            return c.current?.tracked
+        }
+        tracked?.cancel()
+        run.kick.set()
+        run.inbox.cancel()
+    }
+
+    func isStopped(_ run: Run) -> Bool {
+        core.withLock { c in
+            c.closed || c.current?.run !== run || c.current?.stopped != false
+        }
+    }
+
+    /// Record `message` as handed on, just before the consumer gets it.
+    func handingOn(_ message: Message) {
+        core.withLock { c in
+            c.queued.remove(message.id)
+            if !c.acked.contains(message.id) {
+                c.delivered.insert(message.id)
+            }
+        }
+    }
+
+    /// Forget messages queued that never reached the consumer, and ask a running loop to read
+    /// them again: it skipped them while they were queued.
+    func notHanded(_ messages: [Message]) {
+        if messages.isEmpty {
+            return
+        }
+        let ids = Set(messages.map(\.id))
+        core.withLock { c in
+            c.queued.subtract(ids)
+            c.delivered.subtract(ids)
+        }
+        requestDrain()
+    }
+
+    func requestDrain() {
+        let tracked = core.withLock { c -> RequestHandle? in
+            c.current?.interrupted = true
+            c.current?.wake = true
+            return c.current?.tracked
+        }
+        tracked?.cancel()
+    }
+
+    /// A Tracker for the loop's requests: it refuses a request once the run is stopped, and with
+    /// `interruptible` (the wait) once a drain was asked for, in the same critical section that
+    /// registers the request, so a drain request never misses it.
+    func tracker(_ run: Run, interruptible: Bool) -> Tracker {
+        { [core] handle in
+            try core.withLock { c in
+                guard let current = c.current, current.run === run, !current.stopped, !c.closed else {
+                    if handle != nil {
+                        throw LoopSignal.stopped
+                    }
+                    return
+                }
+                if handle != nil && interruptible && current.interrupted {
+                    throw LoopSignal.interrupted
+                }
+                c.current?.tracked = handle
+            }
+        }
+    }
+
+    private func takeWake(_ run: Run) -> Bool {
+        core.withLock { c in c.current?.run === run && c.current?.wake == true }
+    }
+
+    func receive(_ run: Run, session: String, onState: (@Sendable (ConnectionState) -> Void)?) async {
+        let watcher = Task.detached { [weak self, timing, hooks] in
+            var continuous = hooks.continuousNow()
+            var suspending = hooks.suspendingNow()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(timing.wakeCheck))
+                let nowContinuous = hooks.continuousNow()
+                let nowSuspending = hooks.suspendingNow()
+                let slept = (nowContinuous - continuous) - (nowSuspending - suspending)
+                continuous = nowContinuous
+                suspending = nowSuspending
+                if slept > max(2, timing.wakeCheck) && !Task.isCancelled {
+                    self?.log(.info, "the machine slept for about \(Int(slept)) s; reconnecting")
+                    self?.retryNow()
+                }
+            }
+        }
+        defer { watcher.cancel() }
+
+        var state: ConnectionState?
+        var failures = 0
+        var degraded = false  // a failure was reported and no wait has completed since
+        var cursor = firstID
+        var joined = false
+        var needDrain = true
+
+        func report(_ new: ConnectionState) throws {
+            if isStopped(run) {
+                throw LoopSignal.stopped
+            }
+            if new != state {
+                state = new
+                log(.info, "mailbox state \(new.rawValue)")
+                onState?(new)
+            }
+        }
+
+        var failure: MailboxError?
+        do {
+            while !isStopped(run) {
+                do {
+                    if !joined {
+                        var body: [String: Any] = ["session": session, "kind": kind]
+                        if let displayName {
+                            body["display_name"] = displayName
+                        }
+                        _ = try await call("POST", "join", body: body, track: tracker(run, interruptible: false))
+                        joined = true
+                        if !degraded {
+                            try report(.ok)
+                        }
+                    }
+                    if needDrain || takeWake(run) {
+                        core.withLock { c in
+                            if c.current?.run === run {
+                                c.current?.interrupted = false
+                                c.current?.wake = false
+                            }
+                        }
+                        let (highest, _, _) = try await drain(run)
+                        cursor = max(cursor, highest)
+                        needDrain = false
+                        if !degraded {  // after a failure only a completed wait says ok
+                            try report(.ok)
+                        }
+                    }
+                    if takeWake(run) {  // a drain was asked for since the last one
+                        continue
+                    }
+                    let pending = try await wait(run, session: session, cursor: cursor)
+                    // Only a wait that completes resets the backoff and reports ok. A drain can
+                    // pass where a proxy cuts every long poll, so it must not reset either one.
+                    try report(.ok)
+                    failures = 0
+                    degraded = false
+                    core.withLock { c in
+                        if c.current?.run === run {
+                            c.current?.retry = false
+                        }
+                    }
+                    if let top = pending.last {
+                        let (highest, seen, complete) = try await drain(run)
+                        await hooks.afterWait?()
+                        afterWait(pending, seen: seen, complete: complete)
+                        cursor = max(cursor, highest, top)
+                    }
+                } catch LoopSignal.interrupted {
+                    needDrain = true
+                } catch let error as MailboxError
+                            where error.kind == .offline || error.kind == .updating
+                            || (error.kind == .refused && [408, 429].contains(error.status ?? 0)) {
+                    if isStopped(run) {
+                        break
+                    }
+                    needDrain = true
+                    let (interrupted, retry) = core.withLock { c -> (Bool, Bool) in
+                        guard c.current?.run === run, let current = c.current else {
+                            return (false, false)
+                        }
+                        c.current?.interrupted = false
+                        c.current?.retry = false
+                        return (current.interrupted, current.retry)
+                    }
+                    if retry {
+                        failures = 0
+                        run.kick.clear()
+                        continue
+                    }
+                    if interrupted && error.kind == .offline {
+                        continue
+                    }
+                    failures += 1
+                    degraded = true
+                    let delay: Double
+                    let bound: Double
+                    if error.kind == .updating {
+                        try report(.updating)
+                        delay = timing.updatingDelay(failures, random: hooks.random())
+                        bound = delay
+                        hooks.backoff?(.updating, failures, bound, delay)
+                    } else {
+                        try report(.offline)
+                        bound = timing.offlineBound(failures)
+                        delay = timing.offlineDelay(failures, random: hooks.random())
+                        hooks.backoff?(.offline, failures, bound, delay)
+                    }
+                    log(.info, "retrying in \(String(format: "%.1f", delay)) s")
+                    if await run.kick.wait(seconds: delay) {
+                        run.kick.clear()
+                        let retry = core.withLock { c -> Bool in
+                            guard c.current?.run === run, c.current?.retry == true else {
+                                return false
+                            }
+                            c.current?.retry = false
+                            return true
+                        }
+                        if retry {
+                            failures = 0
+                        }
+                    }
+                }
+            }
+        } catch LoopSignal.stopped {
+        } catch let error as MailboxError {
+            if !isStopped(run) {
+                failure = error
+                log(.error, "receive loop ended: \(error.kind.rawValue)")
+            }
+        } catch {
+            if !isStopped(run) {
+                failure = MailboxError(.offline, "the receive loop failed")
+                log(.error, "receive loop failed")
+            }
+        }
+        core.withLock { c in
+            if c.current?.run === run {
+                c.current = nil
+            }
+        }
+        run.inbox.end(failure)
+    }
+
+    func wait(_ run: Run, session: String, cursor: String) async throws -> [String] {
+        let query = [URLQueryItem(name: "session", value: session), URLQueryItem(name: "after", value: cursor),
+                     URLQueryItem(name: "hold", value: timing.holdText)]
+        let answer = try await call("GET", "wait", query: query, timeout: timing.waitTimeout,
+                                    track: tracker(run, interruptible: true))
+        guard let pending = answer["pending"] as? [Any] else {
+            throw MailboxError.unreadable
+        }
+        var ids: [String] = []
+        for item in pending {
+            guard let id = (item as? [String: Any])?["id"] as? String, isMessageID(id) else {
+                throw MailboxError.unreadable
+            }
+            ids.append(id)
+        }
+        return ids.sorted()
+    }
+
+    /// Reads until a batch holds nothing new and hands on each new message. Returns the highest
+    /// id read, the ids read, and whether the last read left nothing unread.
+    func drain(_ run: Run) async throws -> (String, Set<String>, Bool) {
+        var highest = firstID
+        var seen = Set<String>()
+        var complete = false
+        while !isStopped(run) {
+            let acks = core.withLock { $0.acks }
+            let answer = try await call("POST", "read", body: ["limit": timing.readBatch],
+                                        track: tracker(run, interruptible: false))
+            let batch = try parseRead(answer)
+            complete = batch.remaining == 0
+            var fresh: [Message] = []
+            core.withLock { c in
+                for message in batch.messages {
+                    highest = max(highest, message.id)
+                    seen.insert(message.id)
+                    if !c.delivered.contains(message.id) && !c.queued.contains(message.id)
+                        && !c.acked.contains(message.id) {
+                        c.queued.insert(message.id)
+                        fresh.append(message)
+                    }
+                }
+                c.hidden.subtract(seen)
+                c.incomplete = !complete
+                if !complete && c.acks != acks {  // an ack may have made more mail readable
+                    c.current?.wake = true
+                }
+                if complete {
+                    c.hidden.removeAll()
+                    c.acked.formIntersection(seen)
+                }
+            }
+            for (index, message) in fresh.enumerated() {
+                if isStopped(run) {
+                    notHanded(Array(fresh[index...]))
+                    throw LoopSignal.stopped
+                }
+                log(.info, "delivering \(message.id)")
+                log(.debug, "message \(message.id) is from \(message.sender)")
+                run.inbox.deliver(message)
+            }
+            if fresh.isEmpty || complete {
+                break
+            }
+        }
+        updateUnreachable()
+        return (highest, seen, complete)
+    }
+
+    func afterWait(_ pending: [String], seen: Set<String>, complete: Bool) {
+        core.withLock { c in
+            if !complete {
+                c.hidden.formUnion(Set(pending).subtracting(seen).subtracting(c.delivered).subtracting(c.queued)
+                    .subtracting(c.acked))
+            }
+        }
+        updateUnreachable()
+    }
+
+    func updateUnreachable() {
+        let (changed, value) = core.withLock { c -> (Bool, Unreachable?) in
+            let hidden = c.hidden.subtracting(c.delivered).subtracting(c.queued).subtracting(c.acked)
+            c.hidden = hidden
+            let value = hidden.max().map { Unreachable(count: hidden.count, highestID: $0) }
+            let changed = value != c.unreachable
+            c.unreachable = value
+            return (changed, value)
+        }
+        if changed, let value {
+            log(.warning, "\(value.count) newer messages up to \(value.highestID) cannot be fetched until some fetched mail is acked")
+        }
+    }
+}
