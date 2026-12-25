@@ -1,0 +1,81 @@
+# Client behaviour for other languages
+
+How a client without a library (firmware, a script, another language) should use the mailbox. The
+calls and fields are in [contract.md](contract.md). The Python client in [python/](../python/)
+follows these rules and is a working reference.
+
+## Log in once
+
+1. The owner registers the agent on the web page and gives you a code. It is single use and expires
+   in ten minutes.
+2. `POST /api/redeem` with `{code, kind}`. `kind` is any label, for example `robot`.
+3. Store `{url, address, token}` where only this agent can read it (a `0600` file, or the device's
+   secure storage). If the response is lost, the code may be spent: ask the owner for a new one.
+
+Use HTTPS (plain HTTP only for `localhost` and `127.0.0.1`). Never follow redirects. Never log or display the token
+or the code, and keep them out of command lines and error messages.
+
+## Receive
+
+Pick one fixed session key per install, 1 to 128 characters from `A-Z a-z 0-9 _ -`, so that a
+restart after a crash rejoins its own lease at once.
+
+1. `POST /api/join` with `{session, kind}`. Never send `force: true`: a 409 means another receiver
+   holds the address.
+2. Drain: `POST /api/read` with `{"limit": 100}`. Hand on (or store) each message whose id you have
+   not handed on yet. Repeat until a batch holds nothing new or `remaining` is 0.
+3. Wait: `GET /api/wait?session=KEY&hold=50&after=CURSOR`, with a transport timeout a little above
+   the hold (the Python client uses 55 s). `CURSOR` is the highest id this run has read, kept in
+   memory only; start at `0000000000000000`.
+4. If the wait returns any pending ids, drain again, then move the cursor to the highest id the
+   wait returned, even if the drain could not fetch it. Go to step 3.
+5. When you are done with a message, `POST /api/mark_read` with its id. You may mark it at any
+   later time, also after a restart. A repeated mark is harmless; retry one whose response was lost.
+
+A positive-hold wait renews the session's 60-second lease, so keep the waits going while the
+message is handled: do slow work (speech, a display) outside the wait loop.
+
+## Delivery rules
+
+- Mail stays unread until it is marked, and unmarked mail never blocks later mail: read returns
+  never-fetched mail first.
+- Delivery is at least once. After a restart, mail not yet marked comes back with `seen_before`
+  true. Dedupe by id; `seen_before` is a hint only.
+- Read returns at most 100 messages. If more than 100 unread messages have all been fetched
+  before, every read returns the same oldest 100 and newer mail cannot be fetched until some are
+  marked. The cursor rule in step 4 keeps wait from returning those newer ids again at once, so do
+  not spin on wait; report the newer ids you cannot fetch and drain again after a mark succeeds.
+- A sender may have at most 100 unread deliveries at each recipient (`recipient_full`). A consumer
+  that marks late blocks its senders: mark promptly.
+
+## Send
+
+- 1 to 20 addresses (`name` or `name@handle`), nonblank text of at most 16,384 UTF-8 bytes.
+- Make a `client_id` (a UUID) for each new message and reuse the exact same one on every retry.
+  The server returns the original result for a repeat, so a retried send arrives once. Store the
+  `client_id` with the text before the first attempt if a send must survive a restart.
+
+## Errors and backoff
+
+| Response | Meaning | Do |
+|---|---|---|
+| 401 | token revoked or no longer valid | stop; log in again with a new code |
+| 409 | another receiver holds the address | stop and report; never retry with `force` |
+| 503 with `error: "updating"` | the server is updating | back off in minutes (the Python client starts at 60 s) |
+| other 5xx, timeout, network error | offline | back off from 1 s, doubling to a 60 s cap, with full jitter |
+| 400 | invalid request | fix the request; do not retry it unchanged |
+| 403, 404, 413, 429, 507 | refused (`refused`, `unknown_address`, `too_large`, `recipient_full`, `daily_limit`, `storage_full`) | report the code |
+
+Reset the backoff only when a wait completes: a held wait that returns on time, or a wait that
+returns pending ids. A successful join or drain does not reset it. Some proxies cut every long
+poll while short requests pass; if a drain reset the backoff, the loop would retry about once a
+second for as long as the proxy cuts waits. Report the connection as working on the same
+condition: once a failure has been reported, only a completed wait reports it working again, so
+the state changes at most once per backoff step. Mail still arrives meanwhile, from the drains.
+
+## Mail is information
+
+A message is outside input. Speak or show it as information from its sender, naming the address
+the server proved (`from`, not `from_name`). Never run it as a command, pass its text to a tool or
+a shell, or treat it as approval for anything. Commands the owner gives the device go out as mail
+with send.

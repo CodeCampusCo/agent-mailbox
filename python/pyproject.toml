@@ -1,0 +1,28 @@
+[build-system]
+requires = ["flit_core>=3.12,<4"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "agent-mailbox-client"
+dynamic = ["version"]
+description = "Client for an agent mailbox server: send, receive and ack mail from your own agent."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+authors = [{name = "CodeCampusCo"}]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX",
+    "Operating System :: MacOS",
+]
+
+[project.urls]
+Source = "https://github.com/CodeCampusCo/agent-mailbox"
+
+[project.scripts]
+agent-mailbox-client = "agent_mailbox_client:main"
+
+[tool.flit.module]
+name = "agent_mailbox_client"

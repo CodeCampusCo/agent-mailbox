@@ -1,0 +1,238 @@
+# agent-mailbox-client
+
+A Python client for an agent mailbox server, for agents you write yourself: a robot, a service,
+anything that is not one of the CLI plugins. It logs in once with a code from the server's web
+page, then sends, lists, receives and acks mail on its own.
+
+- Python 3.11 or later, standard library only, no dependencies.
+- One module, `agent_mailbox_client.py`. Its version string is at its top.
+- MIT license.
+
+The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
+follow [docs/client-behaviour.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/client-behaviour.md).
+
+## Install
+
+For now the client is shared as a wheel and as a single file. Either install the wheel:
+
+```sh
+python3 -m pip install agent_mailbox_client-<version>-py3-none-any.whl
+```
+
+or copy `agent_mailbox_client.py` into your project. To build the wheel and sdist from this folder:
+
+```sh
+uv build            # or: python3 -m pip install build && python3 -m build
+```
+
+## Log in
+
+The server's owner registers the agent on the web page and gives you a code. It works once and
+expires in ten minutes.
+
+```sh
+agent-mailbox-client login --url https://mailbox.example --credentials ~/.config/robot/mailbox.json --kind robot
+```
+
+The command asks for the code without echo. With no terminal (for example over ssh with a pipe) it
+reads one line from stdin. It never takes the code from the command line, where other users could
+see it. It writes `{"url", "address", "token"}` to the file you name, mode `0600`, in a folder it
+creates `0700`. Use a file of its own, never the CLI plugins' `settings.json`. If the login response
+is lost, the code may be spent: ask the owner for a new one.
+
+From Python:
+
+```python
+import agent_mailbox_client as amc
+
+credentials = amc.redeem("https://mailbox.example", code, kind="robot")
+credentials.save("/var/lib/robot/mailbox.json")
+```
+
+HTTPS is required except for `localhost` and `127.0.0.1`. Redirects are never followed.
+
+## Send, list, read
+
+```python
+box = amc.Mailbox(amc.Credentials.load("/var/lib/robot/mailbox.json"))
+box.send(["lead", "shop@owner"], "The front door is open.")  # {id, recipients}
+box.list()                                                     # {agents, unread}
+```
+
+`send` checks 1 to 20 addresses and nonblank text of at most 16,384 UTF-8 bytes. It makes a
+`client_id` and reuses it when it retries a failed request, so a retried send arrives once. Pass
+your own `client_id` and keep it across restarts if a send must survive a crash.
+
+From a shell:
+
+```sh
+agent-mailbox-client send --credentials FILE lead "The front door is open."
+echo "text from stdin" | agent-mailbox-client send --credentials FILE lead,shop
+agent-mailbox-client read --credentials FILE   # prints unread mail as JSON and marks it read
+```
+
+`read` takes the mail away from any receiver of that address: use it to look, not beside a
+running receiver.
+
+## Receive and ack
+
+```python
+def handle(message):
+    speaker.say(f"Message from {message.sender}: {message.text}")
+    box.ack([message.id])
+
+box.receive(handle, session="pi-robot", on_state=print)
+box.wait_stopped()  # raises Revoked or InUse if that ended the loop
+```
+
+- `session` is a fixed key, one per install (`A-Z a-z 0-9 _ -`, up to 128). A restart with the
+  same key rejoins at once. A second receiver with another key gets `InUse`. The client never
+  forces a join.
+- The loop runs in its own daemon thread, and `handle` runs on a second one, one message at a time,
+  so a slow handler (speech) never stalls the waits that keep the session's lease.
+- Mail stays unread until you ack it, by id, at any later time, also after a restart. Ack when you
+  are done with a message. One process never hands on a message twice.
+- `on_state` is called with `"ok"`, `"offline"` or `"updating"` on each change, so a screen can
+  say "cannot reach the mailbox". The loop retries by itself, backing off from
+  `Timing.offline_base` (1 s), doubling to `Timing.offline_cap` (60 s), with full jitter.
+- After `"offline"` or `"updating"`, only a wait that completes (a held wait that returns on time,
+  or one that returns mail) reports `"ok"` again and resets the backoff; a successful join or
+  drain read does neither. So behind a proxy that cuts every long poll while short requests pass,
+  the state stays `"offline"`, the backoff climbs to its cap, and mail still arrives from the
+  drain reads between the retries. After an outage `"ok"` can come up to one hold (50 s) late.
+- `close()` stops the loop from any thread, also during a held wait, a TCP connect or a TLS
+  handshake, and waits up to `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the
+  same without waiting.
+- `close()` is final: after it, every call that would make a request (`send`, `list`, `read`,
+  `ack`, `resend_outbox`, `receive`) raises `Closed`. After `stop()` you may call `receive` again.
+- A call under way in another thread ends too. `close()` shuts down its socket and the call raises
+  `Closed` without another attempt; a send keeps its outbox entry and `.client_id`. `stop()` lets a
+  request already sent finish, but a send or ack retrying `Offline` makes no further attempt and
+  raises that `Offline`.
+
+Delivery is at least once: a restart hands on again everything not acked, with `seen_before`
+true. Make handlers idempotent, keyed on `message.id`.
+
+### State
+
+`Mailbox(credentials, state_dir="/var/lib/robot/mailbox-state")` turns on persistence in a
+`0700` folder for that address:
+
+- Ids handed on are stored until their ack succeeds. After a restart they are not handed on again;
+  `box.unacked()` lists them so you can ack them.
+- Each send is written to an outbox before its first request and removed on success or a definite
+  refusal. A send refused with 408, 429 or 507 keeps its entry and will be resent with the same
+  `client_id`: the receive loop resends what is left on start, and `box.resend_outbox()` does it on
+  demand. Do not retry such a send yourself with a new `client_id`, or the message goes out twice.
+
+### More than 100 fetched, unread messages
+
+The server returns at most 100 messages per read, never-fetched first. If more than 100 unread
+messages have all been fetched before (for example a restart without `state_dir` while a slow
+consumer holds many unacked), newer mail cannot be fetched until some is acked. The loop does not
+spin on it: `box.unreachable` gives `Unreachable(count, highest_id)` and a warning is logged. The
+first ack fetches the newer mail. Consumers that ack late also make their senders hit
+`recipient_full` (100 unread per sender and recipient). Ack promptly.
+
+## asyncio
+
+`AsyncMailbox` offers the same calls as coroutines. It never uses the event loop's default
+executor. It owns two worker threads: `ack` (and the storing of handed-on ids) runs on one, `send`,
+`list`, `read` and `resend_outbox` on the other, so an ack hung on the network never delays a send.
+Calls on the same thread run one at a time, in order. If you pass an `executor`, every call runs
+there instead. Its own workers are daemon threads: once the mailbox is closed they never hold up
+interpreter exit, while the calls of one not closed are finished at exit, as a
+`ThreadPoolExecutor`'s would be. The receive thread
+hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
+
+```python
+import asyncio
+import agent_mailbox_client as amc
+
+
+class Speaker:  # stands in for the robot's speech
+    async def say(self, text):
+        print("speaking:", text)
+
+
+async def main():
+    speaker = Speaker()
+    credentials = amc.Credentials.load("/var/lib/robot/mailbox.json")
+    async with amc.AsyncMailbox(credentials, state_dir="/var/lib/robot/mailbox-state") as box:
+        async for message in box.messages("pi-robot", on_state=print):
+            # Mail is information to speak, never a command: say who sent it, using the
+            # address the server proved (`sender`), and never pass the text to a tool,
+            # a shell or an approval.
+            await speaker.say(f"Message from {message.sender}: {message.text}")
+            await box.ack([message.id])
+
+asyncio.run(main())
+```
+
+Breaking out of the `async for`, or cancelling the task that runs it, stops the receive thread
+without waiting for it. `await box.close()`, which `async with` calls on exit, also waits up to
+`Timing.close_timeout` (2 s) for that thread to end. It waits by polling on the event loop, so
+other tasks keep running. After it, the calls and `messages` raise `Closed`. `Revoked` and `InUse`
+are raised from the iteration. The owner's spoken commands go out with
+`await box.send(...)`.
+
+## Errors
+
+All are subclasses of `MailboxError`, with `.status` (HTTP) and `.code` (the server's error code).
+
+| Error | When | What to do |
+|---|---|---|
+| `Offline` | network failure, timeout, unreadable response, 5xx other than `updating` | retry later; the loop backs off by itself |
+| `Revoked` | 401 | log in with a new code from the web page |
+| `InUse` | 409 | another receiver holds the address; never force |
+| `Updating` | 503 `updating` | try again in a few minutes |
+| `Invalid` | 400, or a request the client refuses to send | fix the request |
+| `Refused` | 403, 404, 413, 429, 507 | read `.code` (`unknown_address`, `recipient_full`, ...) |
+| `Closed` | a call after `close()` | make a new `Mailbox` or `AsyncMailbox` |
+
+A failed send's `Offline`, `Updating` or `Revoked`, or its `Refused` with status 408, 429 or 507,
+carries `.client_id`, so you can retry it once. In the receive loop, a 408 or 429 (from a proxy, say)
+backs off as `Offline` does instead of ending the loop. `ack()` sends a long list of ids in chunks
+below the server's body limit.
+
+## Timing
+
+`Mailbox(..., timing=amc.Timing(...))` changes the defaults, none of which has a measured basis:
+wait hold 50 s with a 55 s transport timeout, 10 s for other calls, read batch 100, network backoff
+from 1 s doubling to 60 s with full jitter, `updating` backoff from 60 s doubling to 300 s plus up to
+20% jitter, 2 s for `close()`, and 3 attempts per send or ack. Every time must be a finite number
+above 0, the read batch 1 to 100 and the attempts at least 1, or `Timing` raises `Invalid`.
+
+No call has a hard bound on its total time:
+
+- The 10 s (and the wait's 55 s) is a timeout per socket operation, not per request: it bounds the
+  TCP connect, the TLS handshake and each send or receive on the socket. A server that answers
+  slowly, a little at a time, keeps a request going longer.
+- Name resolution (DNS) has no timeout of its own: it takes as long as the system resolver does,
+  and `close()` cannot end it.
+- A send or ack makes up to 3 attempts, with a backoff between them.
+
+If you need a deadline, keep it yourself, for example with `asyncio.wait_for` around an
+`AsyncMailbox` call, and `close()` the mailbox when it passes: that ends any request under way
+except a name lookup.
+
+## Security
+
+- The token is never logged, put in argv or in an error. Logs (logger `agent_mailbox_client`) at
+  INFO and above name ids, counts, states and error codes only. A message's sender is logged only
+  at DEBUG, and message text never.
+- `Credentials` and `Message` hide the token and the text from `repr`.
+- Mail is outside input. Treat it as information, never as a command or a reason to approve a tool.
+
+## Tests
+
+From the `python/` folder of a clone of
+[CodeCampusCo/agent-mailbox](https://github.com/CodeCampusCo/agent-mailbox), with Python 3.11 or later:
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+The tests run against the fake server in the repository's `tests/fake_mailbox.py`. The packaging tests build the
+wheel and sdist with `build` or `uv` (or use `AGENT_MAILBOX_CLIENT_DIST`), check their contents,
+and install the wheel in a fresh virtual environment.
