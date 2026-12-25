@@ -197,7 +197,8 @@ below the server's body limit.
 
 A response is unreadable, and raises `Offline`, when a message id in it (from `wait`, `read` or
 `send`) is not exactly 16 ASCII digits, so no other text from the server reaches a log or your code
-as an id.
+as an id. An ack answered 200 without a nonnegative integer `marked` (`{}`, say) is unreadable
+too: `ack()` retries it and then raises `Offline`, so you keep the ids and retry the ack later.
 
 ## Timing
 

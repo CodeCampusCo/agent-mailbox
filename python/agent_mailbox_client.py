@@ -713,10 +713,18 @@ class Mailbox:
         ids = [ids] if isinstance(ids, str) else list(ids)
         if not all(isinstance(i, str) for i in ids):
             raise Invalid("ids are strings")
+
+        def attempt(chunk):
+            result = self._call("POST", "mark_read", body={"ids": chunk})
+            count = result.get("marked")
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise Offline("could not read the mailbox server's answer to an ack")
+            return count
+
         marked, blocked = 0, False
         try:
             for chunk in _ack_chunks(list(dict.fromkeys(ids))):
-                result = self._retrying(lambda: self._call("POST", "mark_read", body={"ids": chunk}))
+                count = self._retrying(lambda: attempt(chunk))
                 with self._lock:
                     self._acked |= set(chunk)
                     self._delivered -= set(chunk)
@@ -725,8 +733,7 @@ class Mailbox:
                 if self._state:
                     self._state.remove(chunk)
                 log.info("acked %d ids", len(chunk))
-                count = result.get("marked")
-                marked += count if isinstance(count, int) else 0
+                marked += count
         finally:
             if blocked:
                 self._request_drain()

@@ -411,6 +411,20 @@ class Receive(FakeCase):
         box.ack(got.ids)
         self.assertEqual((self.unread(), self.calls("mark_read"), box.unacked()), (0, 2, []))
 
+    def test_an_ack_answer_without_an_integer_marked_is_offline_so_the_caller_retries(self):
+        server = StatusServer()
+        self.addCleanup(server.stop)
+        box = amc.Mailbox(amc.Credentials(server.url, "robot@owner", "t"), timing=FAST)
+        self.addCleanup(box.close)
+        for body in (b"{}", b'{"marked": "1"}', b'{"marked": true}', b'{"marked": -1}', b'{"marked": 1.0}'):
+            server.reply = 200, body, {}
+            server.requests.clear()
+            with self.assertRaises(amc.Offline, msg=body):
+                box.ack(["0000000000000001"])
+            self.assertEqual(server.requests, ["/api/mark_read"] * FAST.send_attempts, body)
+        server.reply = 200, b'{"marked": 1}', {}
+        self.assertEqual(box.ack(["0000000000000001"]), 1)
+
     def test_handler_errors_do_not_stop_the_loop(self):
         box = self.box()
         got = Collector()

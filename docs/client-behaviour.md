@@ -72,6 +72,11 @@ id the server sends (each `pending[].id` from wait, each `messages[].id` from re
 send) must match `^[0-9]{16}$` in full: exactly 16 ASCII digits, nothing before or after. Never
 log, store or compare an id that fails this; drop the whole response instead.
 
+A mark_read answer counts as done only if it is a 200 whose `marked` is a nonnegative integer (a
+JSON number written without a fraction or exponent; not a string, boolean or `null`). Treat any
+other 200, `{}` for example, as unreadable: the mark may not have happened, so keep the ids and
+retry the mark.
+
 Reset the backoff only when a wait completes: a held wait that returns on time, or a wait that
 returns pending ids. A successful join or drain does not reset it. Some proxies cut every long
 poll while short requests pass; if a drain reset the backoff, the loop would retry about once a
