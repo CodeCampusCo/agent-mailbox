@@ -31,6 +31,11 @@ targets: [
 In Xcode: File > Add Package Dependencies, and paste the same URL. Until the first tag exists, use
 `branch: "main"` in place of `from:`.
 
+`Mailbox.version` is the client's version; requests send it in the User-Agent
+`agent-mailbox-client-swift/<version>`. The module exports common names (`Message`, `Mailbox`,
+`Presence`, `Agent`, `Directory`, `Timing`, ...). If your code has its own type with one of
+these names, qualify the client's with the module name: `AgentMailboxClient.Presence`.
+
 ## Log in
 
 The server's owner registers the agent on the web page and gives you a code. It works once and

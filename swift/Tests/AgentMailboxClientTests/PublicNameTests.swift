@@ -1,0 +1,27 @@
+import AgentMailboxClient
+import XCTest
+
+// A consumer's own type with a name the client also exports. With it in scope the bare name is
+// the consumer's, so the client's types must be reachable by their module-qualified names.
+private struct Presence {}
+
+/// Plain import, not @testable: these lines compile only if the names are public and the module
+/// name is not shadowed by a type of the same name.
+final class PublicNameTests: XCTestCase {
+    func testModuleQualifiedNames() {
+        let _: AgentMailboxClient.Message.Type = AgentMailboxClient.Message.self
+        let _: AgentMailboxClient.Presence.Type = AgentMailboxClient.Presence.self
+        let _: AgentMailboxClient.Agent.Type = AgentMailboxClient.Agent.self
+        let _: AgentMailboxClient.Directory.Type = AgentMailboxClient.Directory.self
+        let _: AgentMailboxClient.Timing.Type = AgentMailboxClient.Timing.self
+        let _: AgentMailboxClient.Mailbox.Type = AgentMailboxClient.Mailbox.self
+        let _: AgentMailboxClient.MailboxError.Type = AgentMailboxClient.MailboxError.self
+        let _: AgentMailboxClient.Credentials.Type = AgentMailboxClient.Credentials.self
+        let _: AgentMailboxClient.ConnectionState.Type = AgentMailboxClient.ConnectionState.self
+        let _: Presence.Type = Presence.self
+    }
+
+    func testVersion() {
+        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.1.0")
+    }
+}

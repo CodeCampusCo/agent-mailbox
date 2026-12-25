@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-let userAgent = "agent-mailbox-client-swift/\(AgentMailboxClient.version)"
+let userAgent = "agent-mailbox-client-swift/\(Mailbox.version)"
 
 struct Request: Sendable {
     var method: String

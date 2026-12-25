@@ -81,6 +81,9 @@ enum LoopSignal: Error {
 /// Mail stays unread until you `ack` it, by id, at any later time. Delivery is at least once:
 /// a new process hands on again everything not acked, with `seenBefore` true.
 public final class Mailbox: Sendable {
+    /// The client's version. Its first release will be the git tag of the same name.
+    public static let version = "0.1.0"
+
     public let credentials: Credentials
     public let kind: String
     public let displayName: String?

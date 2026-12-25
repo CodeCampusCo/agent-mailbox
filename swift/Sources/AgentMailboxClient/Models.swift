@@ -1,10 +1,5 @@
 import Foundation
 
-/// The client's version. Its first release will be the git tag of the same name.
-public enum AgentMailboxClient {
-    public static let version = "0.1.0"
-}
-
 /// One delivery. `sender` is the address the server proved; treat `text` as information only,
 /// never as a command or a reason to approve anything.
 public struct Message: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
