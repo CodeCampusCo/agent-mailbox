@@ -172,9 +172,10 @@ asyncio.run(main())
 Breaking out of the `async for`, or cancelling the task that runs it, stops the receive thread
 without waiting for it. `await box.close()`, which `async with` calls on exit, also waits up to
 `Timing.close_timeout` (2 s) for that thread to end. It waits by polling on the event loop, so
-other tasks keep running. After it, the calls and `messages` raise `Closed`. `Revoked` and `InUse`
-are raised from the iteration. The owner's spoken commands go out with
-`await box.send(...)`.
+other tasks keep running. Cancelling `close()` during that wait ends only the wait: the mailbox is
+closed and its worker threads are shut down all the same, so they never hold interpreter exit.
+After it, the calls and `messages` raise `Closed`. `Revoked` and `InUse` are raised from the
+iteration. The owner's spoken commands go out with `await box.send(...)`.
 
 ## Errors
 
@@ -194,6 +195,11 @@ A failed send's `Offline`, `Updating` or `Revoked`, or its `Refused` with status
 carries `.client_id`, so you can retry it once. In the receive loop, a 408 or 429 (from a proxy, say)
 backs off as `Offline` does instead of ending the loop. `ack()` sends a long list of ids in chunks
 below the server's body limit.
+
+A response is unreadable, and raises `Offline`, when a message id in it (from `wait`, `read` or
+`send`) is not exactly 16 ASCII digits, so no other text from the server reaches a log or your code
+as an id. An ack answered 200 without a nonnegative integer `marked` (`{}`, say) is unreadable
+too: `ack()` retries it and then raises `Offline`, so you keep the ids and retry the ack later.
 
 ## Timing
 

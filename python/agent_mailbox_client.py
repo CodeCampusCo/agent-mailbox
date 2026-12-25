@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev3"
+__version__ = "0.1.0.dev4"
 
 import argparse
 import asyncio
@@ -46,6 +46,7 @@ MAX_RECIPIENTS = 20
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 ACK_CHUNK_BYTES = 64 * 1024  # ids per mark_read body; the server refuses bodies over 128 KiB
 FIRST_ID = "0" * 16
+ID_RE = re.compile(r"[0-9]{16}")  # every message id the server sends, matched whole
 SESSION_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 ERROR_CODE_RE = re.compile(r"[a-z_]{1,64}")
@@ -408,8 +409,7 @@ class Message:
 
     @classmethod
     def from_json(cls, item):
-        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
-                or not re.fullmatch(r"[0-9]{16}", item["id"]) or not isinstance(item.get("from"), str)
+        if (not isinstance(item, dict) or not _is_id(item.get("id")) or not isinstance(item.get("from"), str)
                 or not isinstance(item.get("text"), str)):
             raise Offline("could not read a message in the mailbox server's response")
         name = item.get("from_name")
@@ -653,7 +653,7 @@ class Mailbox:
     def _send(self, entry, stop=None):
         def attempt():
             result = self._call("POST", "send", body=entry)
-            if not isinstance(result.get("id"), str) or not isinstance(result.get("recipients"), list):
+            if not _is_id(result.get("id")) or not isinstance(result.get("recipients"), list):
                 raise Offline("could not read the mailbox server's answer to a send")
             return result
 
@@ -713,10 +713,18 @@ class Mailbox:
         ids = [ids] if isinstance(ids, str) else list(ids)
         if not all(isinstance(i, str) for i in ids):
             raise Invalid("ids are strings")
+
+        def attempt(chunk):
+            result = self._call("POST", "mark_read", body={"ids": chunk})
+            count = result.get("marked")
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise Offline("could not read the mailbox server's answer to an ack")
+            return count
+
         marked, blocked = 0, False
         try:
             for chunk in _ack_chunks(list(dict.fromkeys(ids))):
-                result = self._retrying(lambda: self._call("POST", "mark_read", body={"ids": chunk}))
+                count = self._retrying(lambda: attempt(chunk))
                 with self._lock:
                     self._acked |= set(chunk)
                     self._delivered -= set(chunk)
@@ -725,8 +733,7 @@ class Mailbox:
                 if self._state:
                     self._state.remove(chunk)
                 log.info("acked %d ids", len(chunk))
-                count = result.get("marked")
-                marked += count if isinstance(count, int) else 0
+                marked += count
         finally:
             if blocked:
                 self._request_drain()
@@ -968,9 +975,9 @@ class Mailbox:
         result = self._call("GET", "wait", query=query, read_timeout=self.timing.wait_timeout,
                             track=self._track_wait)
         pending = result.get("pending")
-        if not isinstance(pending, list):
+        if not isinstance(pending, list) or not all(isinstance(p, dict) and _is_id(p.get("id")) for p in pending):
             raise Offline("could not read the mailbox server's response")
-        return sorted(p["id"] for p in pending if isinstance(p, dict) and isinstance(p.get("id"), str))
+        return sorted(p["id"] for p in pending)
 
     def _drain(self, deliver):
         """Read until a batch holds nothing new and hand on each new message.
@@ -1029,6 +1036,11 @@ class Mailbox:
         if changed and value:
             log.warning("%d newer messages up to %s cannot be fetched until some fetched mail is acked",
                         value.count, value.highest_id)
+
+
+def _is_id(value):
+    """A message id as the server sends it: exactly 16 ASCII digits. Anything else is unreadable."""
+    return isinstance(value, str) and ID_RE.fullmatch(value) is not None
 
 
 def _decimal(seconds):
@@ -1245,17 +1257,20 @@ class AsyncMailbox:
     async def close(self):
         """Stop the receive loop and wait up to Timing.close_timeout for its thread to end. The
         wait polls on the event loop, so other tasks keep running and no executor is used. Every
-        later call that would make a request raises Closed."""
+        later call that would make a request raises Closed. The workers are shut down even if
+        this is cancelled during that wait, so they never hold interpreter exit."""
         box = self.mailbox
         box._close()
-        thread = box._thread
-        if thread is not None and thread is not threading.current_thread():
-            deadline = time.monotonic() + box.timing.close_timeout
-            while thread.is_alive() and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
-        if self._own:
-            self._executor.shutdown(wait=False)
-            self._acker.shutdown(wait=False)
+        try:
+            thread = box._thread
+            if thread is not None and thread is not threading.current_thread():
+                deadline = time.monotonic() + box.timing.close_timeout
+                while thread.is_alive() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+        finally:
+            if self._own:
+                self._executor.shutdown(wait=False)
+                self._acker.shutdown(wait=False)
 
     async def __aenter__(self):
         return self
