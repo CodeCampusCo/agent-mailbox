@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev3"
+__version__ = "0.1.0.dev4"
 
 import argparse
 import asyncio
@@ -46,6 +46,7 @@ MAX_RECIPIENTS = 20
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 ACK_CHUNK_BYTES = 64 * 1024  # ids per mark_read body; the server refuses bodies over 128 KiB
 FIRST_ID = "0" * 16
+ID_RE = re.compile(r"[0-9]{16}")  # every message id the server sends, matched whole
 SESSION_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 ERROR_CODE_RE = re.compile(r"[a-z_]{1,64}")
@@ -408,8 +409,7 @@ class Message:
 
     @classmethod
     def from_json(cls, item):
-        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
-                or not re.fullmatch(r"[0-9]{16}", item["id"]) or not isinstance(item.get("from"), str)
+        if (not isinstance(item, dict) or not _is_id(item.get("id")) or not isinstance(item.get("from"), str)
                 or not isinstance(item.get("text"), str)):
             raise Offline("could not read a message in the mailbox server's response")
         name = item.get("from_name")
@@ -653,7 +653,7 @@ class Mailbox:
     def _send(self, entry, stop=None):
         def attempt():
             result = self._call("POST", "send", body=entry)
-            if not isinstance(result.get("id"), str) or not isinstance(result.get("recipients"), list):
+            if not _is_id(result.get("id")) or not isinstance(result.get("recipients"), list):
                 raise Offline("could not read the mailbox server's answer to a send")
             return result
 
@@ -968,9 +968,9 @@ class Mailbox:
         result = self._call("GET", "wait", query=query, read_timeout=self.timing.wait_timeout,
                             track=self._track_wait)
         pending = result.get("pending")
-        if not isinstance(pending, list):
+        if not isinstance(pending, list) or not all(isinstance(p, dict) and _is_id(p.get("id")) for p in pending):
             raise Offline("could not read the mailbox server's response")
-        return sorted(p["id"] for p in pending if isinstance(p, dict) and isinstance(p.get("id"), str))
+        return sorted(p["id"] for p in pending)
 
     def _drain(self, deliver):
         """Read until a batch holds nothing new and hand on each new message.
@@ -1029,6 +1029,11 @@ class Mailbox:
         if changed and value:
             log.warning("%d newer messages up to %s cannot be fetched until some fetched mail is acked",
                         value.count, value.highest_id)
+
+
+def _is_id(value):
+    """A message id as the server sends it: exactly 16 ASCII digits. Anything else is unreadable."""
+    return isinstance(value, str) and ID_RE.fullmatch(value) is not None
 
 
 def _decimal(seconds):

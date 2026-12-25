@@ -625,6 +625,39 @@ class Secrets(FakeCase):
         for secret in [credentials.token, code] + texts:
             self.assertNotIn(secret, output)
 
+    def test_a_message_id_that_is_not_16_digits_is_an_unreadable_response_and_never_logged(self):
+        logger = logging.getLogger("agent_mailbox_client")
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        self.addCleanup(logger.removeHandler, handler)
+        self.addCleanup(logger.setLevel, logging.NOTSET)
+        server = StatusServer()
+        self.addCleanup(server.stop)
+        bad = "9999999999999999 forged\nWARNING fake line"
+        message = {"id": bad, "from": "lead@owner", "text": "hi"}
+        # One body for every route: join passes, a drain reads nothing and leaves mail unread, and
+        # the wait names an id that is not 16 digits.
+        server.reply = 200, json.dumps({"messages": [], "remaining": 1, "pending": [{"id": bad}]}).encode(), {}
+        box = amc.Mailbox(amc.Credentials(server.url, "robot@owner", "t"), timing=FAST)
+        self.addCleanup(box.close)
+        states = []
+        box.receive(Collector(), "robot", on_state=states.append)
+        self.assertTrue(until(lambda: sum(p.startswith("/api/wait?") for p in list(server.requests)) >= 3))
+        box.close()
+        self.assertNotIn("forged", stream.getvalue())
+        self.assertIsNone(box.unreachable)
+        self.assertEqual(states, ["ok", "offline"])  # join says ok; no wait ever completes
+        for body in ({"messages": [message], "remaining": 0}, {"id": bad, "recipients": []},
+                     {"id": "123456789012345", "recipients": []}, {"id": "\u0661" * 16, "recipients": []}):
+            server.reply = 200, json.dumps(body).encode(), {}
+            reader = amc.Mailbox(amc.Credentials(server.url, "robot@owner", "t"), timing=FAST)
+            self.addCleanup(reader.close)
+            with self.assertRaises(amc.Offline, msg=body):
+                reader.read() if "messages" in body else reader.send("one", "hello")
+        self.assertNotIn("forged", stream.getvalue())
+
     def test_info_logs_name_no_sender_and_debug_logs_name_the_sender(self):
         logger = logging.getLogger("agent_mailbox_client")
         records = []

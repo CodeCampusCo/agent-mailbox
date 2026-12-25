@@ -65,6 +65,12 @@ message is handled: do slow work (speech, a display) outside the wait loop.
 | other 5xx, timeout, network error | offline | back off from 1 s, doubling to a 60 s cap, with full jitter |
 | 400 | invalid request | fix the request; do not retry it unchanged |
 | 403, 404, 413, 429, 507 | refused (`refused`, `unknown_address`, `too_large`, `recipient_full`, `daily_limit`, `storage_full`) | report the code |
+| 200 that cannot be read | offline (an unreadable response) | back off and retry as for a network error |
+
+Check every 200 before you act on it, and treat one that fails a check as unreadable. Every message
+id the server sends (each `pending[].id` from wait, each `messages[].id` from read, and `id` from
+send) must match `^[0-9]{16}$` in full: exactly 16 ASCII digits, nothing before or after. Never
+log, store or compare an id that fails this; drop the whole response instead.
 
 Reset the backoff only when a wait completes: a held wait that returns on time, or a wait that
 returns pending ids. A successful join or drain does not reset it. Some proxies cut every long

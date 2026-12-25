@@ -195,6 +195,10 @@ carries `.client_id`, so you can retry it once. In the receive loop, a 408 or 42
 backs off as `Offline` does instead of ending the loop. `ack()` sends a long list of ids in chunks
 below the server's body limit.
 
+A response is unreadable, and raises `Offline`, when a message id in it (from `wait`, `read` or
+`send`) is not exactly 16 ASCII digits, so no other text from the server reaches a log or your code
+as an id.
+
 ## Timing
 
 `Mailbox(..., timing=amc.Timing(...))` changes the defaults, none of which has a measured basis:
