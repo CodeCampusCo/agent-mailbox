@@ -264,6 +264,20 @@ extension Mailbox {
         }
     }
 
+    /// Consumes a retryNow() of this run, if there is one, and clears the kick that came with it,
+    /// in one critical section with retryNow(), so a kick never outlives its retry: a later backoff
+    /// is ended only by a later retryNow(). A stopped run keeps its kick, which ends its backoff.
+    func takeRetry(_ run: Run) -> Bool {
+        core.withLock { c in
+            guard c.current?.run === run, let current = c.current, !current.stopped, !c.closed else {
+                return false
+            }
+            c.current?.retry = false
+            run.kick.clear()
+            return current.retry
+        }
+    }
+
     private func takeWake(_ run: Run) -> Bool {
         core.withLock { c in c.current?.run === run && c.current?.wake == true }
     }
@@ -343,11 +357,7 @@ extension Mailbox {
                     try report(.ok)
                     failures = 0
                     degraded = false
-                    core.withLock { c in
-                        if c.current?.run === run {
-                            c.current?.retry = false
-                        }
-                    }
+                    _ = takeRetry(run)
                     if let top = pending.last {
                         let (highest, seen, complete) = try await drain(run)
                         await hooks.afterWait?()
@@ -363,17 +373,15 @@ extension Mailbox {
                         break
                     }
                     needDrain = true
-                    let (interrupted, retry) = core.withLock { c -> (Bool, Bool) in
-                        guard c.current?.run === run, let current = c.current else {
-                            return (false, false)
+                    let interrupted = core.withLock { c -> Bool in
+                        let interrupted = c.current?.run === run && c.current?.interrupted == true
+                        if interrupted {
+                            c.current?.interrupted = false
                         }
-                        c.current?.interrupted = false
-                        c.current?.retry = false
-                        return (current.interrupted, current.retry)
+                        return interrupted
                     }
-                    if retry {
+                    if takeRetry(run) {
                         failures = 0
-                        run.kick.clear()
                         continue
                     }
                     if interrupted && error.kind == .offline {
@@ -395,18 +403,8 @@ extension Mailbox {
                         hooks.backoff?(.offline, failures, bound, delay)
                     }
                     log(.info, "retrying in \(String(format: "%.1f", delay)) s")
-                    if await run.kick.wait(seconds: delay) {
-                        run.kick.clear()
-                        let retry = core.withLock { c -> Bool in
-                            guard c.current?.run === run, c.current?.retry == true else {
-                                return false
-                            }
-                            c.current?.retry = false
-                            return true
-                        }
-                        if retry {
-                            failures = 0
-                        }
+                    if await run.kick.wait(seconds: delay) && takeRetry(run) {
+                        failures = 0
                     }
                 }
             }

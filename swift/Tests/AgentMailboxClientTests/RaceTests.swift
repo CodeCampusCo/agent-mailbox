@@ -226,6 +226,43 @@ final class WakeTests: FakeCase {
         XCTAssertEqual(backoffs.all, [1, 1])
     }
 
+    func testARetryNowBetweenAReadAndItsDeliveryDoesNotEndALaterBackoff() async throws {
+        var timing = fastTiming()
+        timing.offlineBase = 30
+        timing.offlineCap = 30
+        let backoffs = Collected<Int>()
+        let target = Locked<Mailbox?>(nil)
+        let counter = RouteCounter()
+        var hooks = Hooks()
+        hooks.random = { 1 }  // every backoff is the full 30 s
+        hooks.backoff = { _, failures, _, _ in backoffs.append(failures) }
+        hooks.after = { route in
+            // After the first read answered and before its messages are delivered: no request
+            // is tracked, so the retry can end nothing until the loop's next wait.
+            if route == "read" && counter.bump(route) == 1 {
+                target.withLock { $0 }?.retryNow()
+            }
+        }
+        let mailbox = try await box(timing: timing, hooks: hooks)
+        target.withLock { $0 = mailbox }
+        let consumer = try consume(mailbox)
+        let waiting = try await until { try self.fake.waiters() >= 1 }
+        XCTAssertTrue(waiting)
+        let sent = try send("lead@owner", "robot", "the wait completes and takes the retry")
+        let arrived = await until { consumer.ids == [sent] }
+        XCTAssertTrue(arrived)
+        let waitingAgain = try await until { try self.fake.waiters() >= 1 }
+        XCTAssertTrue(waitingAgain)
+        let reads = try fake.calls("read")
+        try fake.set("drop_wait", 1)
+        let backingOff = await until { backoffs.all == [1] }
+        XCTAssertTrue(backingOff, "\(backoffs.all)")
+        // The backoff is 30 s: no read may follow it now, and no second failure.
+        let ended = await until(1) { (try? self.fake.calls("read")) != reads || backoffs.all.count > 1 }
+        XCTAssertFalse(ended, "the old retryNow ended this backoff: \(backoffs.all)")
+        XCTAssertEqual(backoffs.all, [1])
+    }
+
     func testTheLoopNoticesASleepByItselfAndReconnects() async throws {
         try fake.set("stall_wait", true)
         let slept = Locked(0.0)

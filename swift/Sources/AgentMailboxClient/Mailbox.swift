@@ -54,6 +54,7 @@ struct RunState {
     var interrupted = false  // a drain was asked for: a wait about to start must not
     var wake = false  // a drain was asked for since the last one
     var retry = false  // retryNow(): the next failure does not count and the backoff restarts
+    // Run.kick is set only with `retry` (or on stop) and cleared only with it, by takeRetry().
     var tracked: RequestHandle?
 }
 
@@ -305,6 +306,7 @@ public final class Mailbox: Sendable {
             }
             c.current?.retry = true
             c.current?.interrupted = true
+            c.current?.run.kick.set()  // under the lock, so takeRetry() clears it with the retry
             return c.current
         }
         guard let current else {
@@ -312,7 +314,6 @@ public final class Mailbox: Sendable {
         }
         log(.info, "retrying now")
         current.tracked?.cancel()
-        current.run.kick.set()
     }
 }
 
