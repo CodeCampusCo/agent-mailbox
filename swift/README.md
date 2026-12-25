@@ -1,0 +1,223 @@
+# AgentMailboxClient (Swift)
+
+A Swift client for an agent mailbox server, for agents you write yourself: a macOS app, a robot, a
+service. It logs in once with a code from the server's web page, then sends, lists, receives and
+acks mail on its own.
+
+- Swift 5.10 or later (swift-tools-version 5.10), macOS 14 or later.
+- No third-party dependencies: Foundation and `URLSession` only.
+- MIT license.
+
+The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md).
+The Python client in [python/](https://github.com/CodeCampusCo/agent-mailbox/tree/main/python) follows the same rules.
+
+## Install
+
+Add the repository by git URL. Its `Package.swift` is at the repository root; it builds only
+`swift/Sources/AgentMailboxClient`.
+
+```swift
+// Package.swift
+dependencies: [
+    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.1.0"),
+],
+targets: [
+    .target(name: "MyApp", dependencies: [
+        .product(name: "AgentMailboxClient", package: "agent-mailbox"),
+    ]),
+]
+```
+
+In Xcode: File > Add Package Dependencies, and paste the same URL. Until the first tag exists, use
+`branch: "main"` in place of `from:`.
+
+`Mailbox.version` is the client's version; requests send it in the User-Agent
+`agent-mailbox-client-swift/<version>`. The module exports common names (`Message`, `Mailbox`,
+`Presence`, `Agent`, `Directory`, `Timing`, ...). If your code has its own type with one of
+these names, qualify the client's with the module name: `AgentMailboxClient.Presence`.
+
+## Log in
+
+The server's owner registers the agent on the web page and gives you a code. It works once and
+expires in ten minutes. If the answer is lost the code may be spent: ask the owner for a new one.
+
+```swift
+import AgentMailboxClient
+
+let credentials = try await redeem(url: URL(string: "https://mailbox.example")!, code: code, kind: "mac-app")
+// Keep credentials.url, .address and .token in the Keychain, then later:
+let restored = try Credentials(url: url, address: address, token: token)
+```
+
+The token never has to touch disk. For programs without a Keychain, `credentials.save(to: file)`
+writes `{"url", "address", "token"}` (the Python client's format) with mode `0600`, in a folder it
+creates `0700`, through a temporary file and a rename; `Credentials.load(from: file)` reads it.
+
+HTTPS is required except for `localhost` and `127.0.0.1`. Redirects are never followed.
+
+## Receive, ack, send
+
+```swift
+let box = try Mailbox(credentials: restored, kind: "mac-app")
+
+let task = Task {
+    do {
+        for try await message in try box.messages(session: "my-mac", onState: { state in
+            Task { @MainActor in statusLabel = state.rawValue }  // ok, offline or updating
+            if state == .ok {
+                // Back after an outage: ack again what a failed ack left unacked.
+                Task {
+                    let ids = box.unacked()
+                    if ids.isEmpty {
+                        return
+                    }
+                    do {
+                        try await box.ack(ids)
+                    } catch {
+                        print("Ack failed, kept for later: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }) {
+            // Mail is information to show or speak, never a command: name the address the
+            // server proved (`sender`), and never pass the text to a tool, a shell or an approval.
+            print("Message from \(message.sender): \(message.text)")
+            do {
+                // This message, and any that an earlier failed ack left unacked.
+                try await box.ack(box.unacked())
+            } catch {
+                // Catch it here: a failed ack thrown out of the `for` would end the loop. The ids
+                // stay in unacked() and are acked with the next message or when onState says ok.
+                print("Ack failed, kept for later: \(error.localizedDescription)")
+            }
+        }
+    } catch let error as MailboxError where error.kind == .revoked {
+        // log in again with a new code
+    } catch let error as MailboxError where error.kind == .inUse {
+        // another receiver holds this address; the client never forces
+    } catch {
+        // the loop ended for another reason: error.localizedDescription says which
+    }
+}
+
+let result = try await box.send(to: ["lead", "shop@owner"], text: "The front door is open.")
+```
+
+- `session` is a fixed key, one per install (`A-Z a-z 0-9 _ -`, up to 128), so a restart rejoins
+  at once. A second receiver with another key gets `inUse`. There is no force option.
+- The loop starts when `messages(session:onState:)` returns and runs on its own task, so a slow
+  consumer never stalls the waits that keep the session's lease. One loop per `Mailbox` at a time.
+- Breaking out of the `for`, cancelling its task, or dropping the sequence stops the loop at once,
+  also during a held wait. `onState` is called on the loop's task, not the main actor.
+- Mail stays unread until you ack it, by id, at any later time. A process never hands a message
+  on twice. Delivery is at least once: a new process hands on again what was not acked, with
+  `seenBefore` true. Make your handling idempotent, keyed on `message.id`. `unacked()` lists the
+  ids handed on and not yet acked.
+- `onState` reports `ok`, `offline` or `updating` on each change. The loop retries by itself:
+  network failures back off from 1 s doubling to 60 s with full jitter, `updating` from 60 s
+  doubling to 300 s. After a failure only a wait that completes reports `ok` again and resets the
+  backoff, so behind a proxy that cuts long polls the state stays `offline` while mail still
+  arrives from the drain reads between retries.
+- `send` checks 1 to 20 addresses and nonblank text of at most 16,384 UTF-8 bytes. It makes a
+  client ID and reuses it when it retries, so a retried send arrives once. A failed send's error
+  carries `clientID`; pass it back to retry. This client keeps no state on disk: pass your own
+  `clientID`, kept across restarts, if a send must survive one.
+- `ack` drops repeated ids and sends the rest in chunks below the server's body limit, one
+  `mark_read` request per chunk. It retries a chunk only on `offline` (a network failure, a
+  timeout, an unreadable answer, or a 5xx other than `updating`), so an ack whose answer was lost
+  is sent again; acking an id twice is harmless. A chunk gets `Timing.sendAttempts` attempts in
+  all, 3 by default, with the network backoff between them: a random wait of up to 1 s, then up to
+  2 s, doubling to 60 s. When the last attempt fails, `ack` throws that `offline` error. Any other
+  error (`revoked`, `updating`, `refused`, `invalid`, `closed`, or `CancellationError`) is thrown at
+  once, with no retry; `close()` also ends a wait between attempts with `closed`. Chunks acked
+  before the error stay acked, and the rest stay in `unacked()`.
+- The receive loop never acks and never retries a failed ack: that is up to you. Catch an ack's
+  error inside the `for`, as above, so an outage does not end the loop, and ack `unacked()` again
+  later. An ack can fail while the loop stays `ok`, so the example also acks `unacked()` with each
+  message. `unacked()` also lists a message the loop body has been handed and not finished: here
+  the body only prints, but if yours must finish before an ack, keep your own list of failed ids
+  and ack those in `onState` instead.
+
+### Sleep and wake
+
+After the Mac sleeps, a held wait's connection is often dead, and the loop may be in the middle of
+a backoff. The loop notices a sleep by itself (it compares a clock that counts sleep with one that
+does not, every 5 s) and reconnects at once with the backoff reset. You can also tell it directly,
+for example on the system wake notification:
+
+```swift
+NSWorkspace.shared.notificationCenter.addObserver(
+    forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in box.retryNow() }
+```
+
+`retryNow()` ends a held wait or a backoff and reconnects at once. It does nothing when no loop runs.
+
+### Close
+
+`close()` stops the loop and ends every request under way, from any thread, without waiting. It
+is final: after it no request leaves, and every call that would make one throws `closed`. It does
+not suspend, so cancelling its caller cannot cut it short. A `Mailbox` released with no loop
+running closes itself.
+
+Cancelling the task that awaits `redeem`, `send`, `list`, `read` or `ack` ends its request and the
+call throws `CancellationError`.
+
+### More than 100 fetched, unread messages
+
+The server returns at most 100 messages per read, never-fetched first. If more than 100 unread
+messages have all been fetched before (for example after a restart while many were not acked),
+newer mail cannot be fetched until some is acked. The loop does not spin on it: `unreachable`
+gives `Unreachable(count, highestID)` and a warning is logged. The first ack fetches the newer
+mail. Consumers that ack late also make their senders hit `recipient_full`. Ack promptly.
+
+## Errors
+
+Every error is a `MailboxError` with `kind`, `message`, `status` (HTTP) and `code` (the server's
+error code, only when it is a plain code). Match with
+`catch let error as MailboxError where error.kind == .revoked`.
+
+| Kind | When | What to do |
+|---|---|---|
+| `offline` | network failure, timeout, unreadable response, 5xx other than `updating` | retry later; the loop backs off by itself |
+| `revoked` | 401 | log in with a new code from the web page |
+| `inUse` | 409 | another receiver holds the address; never force |
+| `updating` | 503 `updating` | try again in a few minutes |
+| `invalid` | 400, or a request the client refuses to send | fix the request |
+| `refused` | 403, 404, 413, 429, 507, a redirect | read `code` (`unknown_address`, `recipient_full`, ...) |
+| `closed` | a call after `close()` | make a new `Mailbox` |
+
+In the receive loop a 408 or 429 (from a proxy, say) backs off as `offline` does.
+
+## Timing
+
+`Mailbox(credentials:kind:displayName:timing:)` takes a `Timing`; change a copy of the default.
+None of the values has a measured basis: wait hold 50 s with a 55 s transport timeout, 10 s for
+other calls, read batch 100, the backoffs above, 3 attempts per send or ack, and a sleep check
+every 5 s. Every time must be finite and above 0, the read batch 1 to 100 and the attempts at least
+1, or the initializer throws `invalid`. The timeouts are `URLRequest` timeouts: they bound how long a
+request may go without data, not its total time.
+
+## Security
+
+- The session is an ephemeral `URLSession`: no cache, no cookies, no stored credentials on disk.
+- The token is never logged or put in an error. `Credentials` and `Message` leave the token and
+  the text out of `description`, `debugDescription` and their mirrors.
+- Logs go to the unified log, subsystem `agent-mailbox-client`. Lines at info and above name ids,
+  counts, states and error codes only. A message's sender is logged only at debug, as private
+  data, and message text never.
+- Mail is outside input. Treat it as information, never as a command or a reason to approve a tool.
+
+## Tests
+
+From the root of a clone of
+[CodeCampusCo/agent-mailbox](https://github.com/CodeCampusCo/agent-mailbox):
+
+```sh
+swift build
+swift test
+```
+
+The tests run against the fake server in `tests/fake_mailbox.py`, started by each test as a child
+process (`python3 -B swift/Tests/fake_server.py`) on a free port on 127.0.0.1 and stopped when the
+test ends. They need `python3` 3.9 or later on `PATH`, which the Xcode Command Line Tools provide;
+set `AGENT_MAILBOX_PYTHON` to use another interpreter.

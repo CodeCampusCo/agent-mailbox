@@ -5,6 +5,7 @@ import json
 import math
 import re
 import socket
+import socketserver
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +21,20 @@ def invalid_json_constant(value):
     raise ValueError(value)
 
 
+class LocalHTTPServer(ThreadingHTTPServer):
+    """A ThreadingHTTPServer that skips the reverse DNS lookup of its address in server_bind.
+
+    HTTPServer.server_bind sets server_name from socket.getfqdn(host), and on GitHub's hosted
+    macOS runners that lookup of 127.0.0.1 can take about 30 seconds. Nothing here reads
+    server_name, so it is set to the host as given."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 STALL = object()
+CUT = object()  # a dropped response: the headers arrive, then the connection closes mid-body
 
 
 class FakeMailbox:
@@ -66,8 +80,22 @@ class FakeMailbox:
                         fake.stalled.set()
                         fake.stall_release.wait()
                         return
+                    if out is CUT:
+                        # Close after the headers, partway into the body: the response has begun,
+                        # so no HTTP stack (Darwin's URLSession resends an idempotent GET cut
+                        # before its first byte) can quietly resend the request.
+                        with contextlib.suppress(OSError):
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", "16")
+                            self.end_headers()
+                            self.wfile.write(b"{")
+                        with contextlib.suppress(OSError):
+                            self.connection.shutdown(socket.SHUT_RDWR)
+                        return
                     if out is None:
-                        self.connection.shutdown(socket.SHUT_RDWR)
+                        with contextlib.suppress(OSError):
+                            self.connection.shutdown(socket.SHUT_RDWR)
                         return
                     status = 200
                 except Fault as e:
@@ -93,7 +121,7 @@ class FakeMailbox:
             def log_message(self, *_):
                 pass
 
-        self.http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.http = LocalHTTPServer(("127.0.0.1", port), Handler)
         self.port = self.http.server_port
         self.url = f"http://127.0.0.1:{self.port}"
         self.running = True
@@ -277,7 +305,7 @@ class FakeMailbox:
                     marked += 1
             if self.drop_mark:
                 self.drop_mark = False
-                return None
+                return CUT
             return {"marked": marked}
         return self.wait(address, token, args)
 
@@ -342,7 +370,7 @@ class FakeMailbox:
         self.wake.notify_all()
         if self.drop_send:
             self.drop_send = False
-            return None
+            return CUT
         return self.send_response(result)
 
     def send_response(self, result):
@@ -363,7 +391,7 @@ class FakeMailbox:
             raise Fault(400, "invalid")
         hold = float(hold)
         if self.cut_waits:
-            return None
+            return CUT
         key = address, args["session"]
         sessions = self.live_sessions(address)
         if sessions and key[1] not in sessions:
@@ -388,7 +416,7 @@ class FakeMailbox:
                     raise Fault(401, "unauthorized")
                 if self.drop_wait:
                     self.drop_wait -= 1
-                    return None
+                    return CUT
                 items = pending()
                 left = until - time.monotonic()
                 if items or left <= 0:

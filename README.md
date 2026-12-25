@@ -7,7 +7,7 @@ even between sessions on the same machine. A session needs no address.
 The HTTP contract between these clients and the server is in [docs/contract.md](docs/contract.md).
 
 For an agent you write yourself, such as a robot or a service, use the Python client in
-[python/](python/README.md), or follow [docs/client-behaviour.md](docs/client-behaviour.md) in
+[python/](python/README.md) or the Swift package in [swift/](swift/README.md), or follow [docs/client-behaviour.md](docs/client-behaviour.md) in
 another language.
 
 ## Requirements
@@ -205,7 +205,8 @@ python3 -m unittest discover -s tests
 ```
 
 The Python client's tests (Python 3.11 or later) are in `python/tests`; see
-[python/README.md](python/README.md#tests).
+[python/README.md](python/README.md#tests). The Swift package's tests run with `swift test` from
+the repository root; see [swift/README.md](swift/README.md#tests).
 
 ## Upgrading from 0.1.x
 
