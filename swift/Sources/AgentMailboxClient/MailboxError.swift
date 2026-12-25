@@ -51,6 +51,7 @@ public struct MailboxError: Error, Sendable, CustomStringConvertible, LocalizedE
     static let closed = MailboxError(.closed, "this mailbox is closed; make a new one")
     static let offline = MailboxError(.offline, "could not reach the mailbox server")
     static let unreadable = MailboxError(.offline, "could not read the mailbox server's response")
+    static let tooLarge = MailboxError(.offline, "the mailbox server's response is too large")
 }
 
 let maxResponseBytes = 16 * 1024 * 1024

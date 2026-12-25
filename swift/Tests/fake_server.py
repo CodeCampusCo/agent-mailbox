@@ -70,12 +70,55 @@ class Silent:
             self.accepted.append(conn)
 
 
+class Flood:
+    """A server that answers 200 with `size` body bytes and then holds the connection open, so
+    the body never ends. With `length` it also declares that Content-Length."""
+
+    def __init__(self, size, length):
+        self.size, self.length = size, length
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.url = "http://127.0.0.1:%d" % self.listener.getsockname()[1]
+        self.held = []
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.held.append(conn)
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            conn.settimeout(30)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                data += chunk
+            head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            if self.length is not None:
+                head += "Content-Length: %d\r\n" % self.length
+            conn.sendall(head.encode("ascii") + b"\r\n")
+            block = b" " * 65536
+            sent = 0
+            while sent < self.size:
+                count = min(len(block), self.size - sent)
+                conn.sendall(block[:count])
+                sent += count
+        except OSError:
+            return
+
+
 def main():
     fake = FakeMailbox()
     offset = [0.0]
     fake.now = lambda: time.time() + offset[0]
     codes = [0]
-    replies, silents = {}, {}
+    replies, silents, floods = {}, {}, []
 
     def command(op, args):
         if op == "register":
@@ -135,6 +178,10 @@ def main():
             server = Silent()
             silents[server.url] = server
             return server.url
+        if op == "flood":  # a 200 whose body never ends: `size` bytes, then nothing
+            server = Flood(args["size"], args.get("length"))
+            floods.append(server)
+            return server.url
         if op == "silent_count":
             return len(silents[args["url"]].accepted)
         raise ValueError("unknown op: " + op)
@@ -160,6 +207,10 @@ def main():
         for server in replies.values():
             server.http.shutdown()
             server.http.server_close()
+        for server in floods:
+            server.listener.close()
+            for conn in server.held:
+                conn.close()
         for server in silents.values():
             server.listener.close()
             for conn in server.accepted:

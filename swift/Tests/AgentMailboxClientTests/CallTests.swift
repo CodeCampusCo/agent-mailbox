@@ -354,3 +354,42 @@ final class CancelTests: FakeCase {
         XCTAssertTrue(error is CancellationError, "read threw \(String(describing: error))")
     }
 }
+
+final class ResponseLimitTests: FakeCase {
+    /// A list() against a server whose 200 body never ends: the call must end promptly once
+    /// the limit is passed, long before the request timeout.
+    func assertStopsPromptly(size: Int, length: Int?, file: StaticString = #filePath, line: UInt = #line) async throws {
+        var arguments: [String: Any] = ["size": size]
+        if let length {
+            arguments["length"] = length
+        }
+        let server = URL(string: try fake.command("flood", arguments) as! String)!
+        var timing = fastTiming()
+        timing.requestTimeout = 10
+        let mailbox = try Mailbox(credentials: Credentials(url: server, address: "robot@owner", token: "t"), timing: timing)
+        mailboxes.append(mailbox)
+        let started = Date()
+        let error = await assertKind(.offline, { _ = try await mailbox.list() }, file: file, line: line)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5, file: file, line: line)
+        XCTAssertEqual(error?.message, "the mailbox server's response is too large", file: file, line: line)
+    }
+
+    func testABodyOverTheLimitIsStoppedWhileItArrives() async throws {
+        try await assertStopsPromptly(size: maxResponseBytes + 1, length: nil)
+    }
+
+    func testADeclaredLengthOverTheLimitIsRefusedBeforeTheBody() async throws {
+        try await assertStopsPromptly(size: 10, length: maxResponseBytes + 1)
+    }
+
+    func testABodyAtTheLimitIsReadWhole() async throws {
+        let body = "{\"agents\": [], \"unread\": 0}"
+        let padded = body + String(repeating: " ", count: maxResponseBytes - body.utf8.count)
+        let server = try fake.reply(200, padded)
+        let mailbox = try Mailbox(credentials: Credentials(url: server, address: "robot@owner", token: "t"),
+                                  timing: fastTiming())
+        mailboxes.append(mailbox)
+        let directory = try await mailbox.list()
+        XCTAssertEqual(directory.unread, 0)
+    }
+}

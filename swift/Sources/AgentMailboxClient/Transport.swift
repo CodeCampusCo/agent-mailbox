@@ -67,11 +67,72 @@ final class RequestHandle: @unchecked Sendable {
     }
 }
 
-/// Refuses every redirect: URLSession then completes the task with the 3xx answer itself.
-final class RedirectRefuser: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// The session's delegate. It collects each task's body and stops a body over `limit` bytes while
+/// it arrives (on its declared length, else once more than `limit` bytes came), so no more than
+/// about `limit` bytes are ever kept. It refuses every redirect: URLSession then completes the
+/// task with the 3xx answer itself.
+final class SessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    /// A body, the response, whether the body went over the limit, and the task's error.
+    typealias Done = @Sendable (Data, URLResponse?, Bool, Error?) -> Void
+
+    private struct Transfer {
+        var data = Data()
+        var tooLarge = false
+        let done: Done
+    }
+
+    let limit: Int
+    private let transfers = Locked([Int: Transfer]())
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    /// Call before the task is resumed.
+    func register(_ task: URLSessionTask, done: @escaping Done) {
+        transfers.withLock { $0[task.taskIdentifier] = Transfer(done: done) }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if response.expectedContentLength > Int64(limit) {
+            transfers.withLock { $0[dataTask.taskIdentifier]?.tooLarge = true }
+            completionHandler(.cancel)
+            dataTask.cancel()  // FoundationNetworking does not end the task on .cancel alone
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let over = transfers.withLock { t -> Bool in
+            guard var transfer = t[dataTask.taskIdentifier], !transfer.tooLarge else {
+                return false
+            }
+            if transfer.data.count + data.count > limit {
+                transfer.tooLarge = true
+                transfer.data = Data()
+            } else {
+                transfer.data.append(data)
+            }
+            t[dataTask.taskIdentifier] = transfer
+            return transfer.tooLarge
+        }
+        if over {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let transfer = transfers.withLock({ $0.removeValue(forKey: task.taskIdentifier) }) else {
+            return
+        }
+        transfer.done(transfer.data, task.response, transfer.tooLarge, error)
     }
 }
 
@@ -80,6 +141,7 @@ final class RedirectRefuser: NSObject, URLSessionTaskDelegate, @unchecked Sendab
 final class Transport: @unchecked Sendable {
     let origin: URL
     private let session: URLSession
+    private let delegate: SessionDelegate
     private let lock = NSLock()
     private var closed = false
 
@@ -95,7 +157,8 @@ final class Transport: @unchecked Sendable {
         #if canImport(Darwin)
         configuration.waitsForConnectivity = false  // fail at once when offline; the loop backs off
         #endif
-        session = URLSession(configuration: configuration, delegate: RedirectRefuser(), delegateQueue: nil)
+        delegate = SessionDelegate(limit: maxResponseBytes)
+        session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 
     var isClosed: Bool {
@@ -155,7 +218,7 @@ final class Transport: @unchecked Sendable {
             throw error
         }
         if data.count > maxResponseBytes {
-            throw MailboxError(.offline, "the mailbox server's response is too large")
+            throw MailboxError.tooLarge
         }
         let status = response.statusCode
         if status == 200, let answered = response.url,
@@ -185,8 +248,11 @@ final class Transport: @unchecked Sendable {
                         if closed {
                             throw MailboxError.closed
                         }
-                        return session.dataTask(with: request) { [weak self] data, response, error in
-                            if error == nil, let data, let response = response as? HTTPURLResponse {
+                        let task = session.dataTask(with: request)
+                        delegate.register(task) { [weak self] data, response, tooLarge, error in
+                            if tooLarge {
+                                continuation.resume(throwing: MailboxError.tooLarge)
+                            } else if error == nil, let response = response as? HTTPURLResponse {
                                 continuation.resume(returning: (data, response))
                             } else if self?.isClosed ?? true {
                                 continuation.resume(throwing: MailboxError.closed)
@@ -194,6 +260,7 @@ final class Transport: @unchecked Sendable {
                                 continuation.resume(throwing: MailboxError.offline)
                             }
                         }
+                        return task
                     }
                 } catch {
                     continuation.resume(throwing: error)
