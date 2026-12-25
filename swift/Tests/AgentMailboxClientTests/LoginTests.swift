@@ -60,6 +60,24 @@ final class LoginTests: FakeCase {
         XCTAssertEqual(try fake.calls("redeem"), 0)
     }
 
+    func testSchemeAndHostCompareCaseInsensitively() async throws {
+        for text in ["HTTPS://h.example", "Https://H.Example:8443", "http://LOCALHOST:1", "HTTP://localhost",
+                     "HTTP://127.0.0.1:1"] {
+            let credentials = try Credentials(url: URL(string: text)!, address: "a@b", token: "t")
+            XCTAssertEqual(credentials.url.absoluteString, text)
+        }
+        let error = await assertKind(.invalid) {
+            _ = try Credentials(url: URL(string: "HTTP://Example.com")!, address: "a@b", token: "t")
+        }
+        XCTAssertNotNil(error)
+        // A mixed-case origin still reaches the server.
+        let upper = URL(string: fake.url.absoluteString.replacingOccurrences(of: "http://", with: "HTTP://"))!
+        let credentials = try await redeem(url: upper, code: try fake.code("robot@owner"), kind: "robot")
+        let mailbox = try await box(credentials: credentials)
+        let directory = try await mailbox.list()
+        XCTAssertEqual(directory.unread, 0)
+    }
+
     func testRedirectsAreRefused() async throws {
         let code = try fake.code("robot@owner")
         let server = try fake.reply(307, "", headers: ["Location": fake.url.absoluteString + "/api/redeem"])

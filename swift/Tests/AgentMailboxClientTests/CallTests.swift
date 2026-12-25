@@ -196,6 +196,26 @@ final class SendTests: FakeCase {
         }
     }
 
+    func testAJSONNumberWithAFractionIsNotAnInteger() async throws {
+        let answers: [(String, @Sendable (Mailbox) async throws -> Void)] = [
+            ("{\"marked\": 1.0}", { _ = try await $0.ack(["0000000000000001"]) }),
+            ("{\"messages\": [], \"remaining\": 0.0}", { _ = try await $0.read() }),
+            ("{\"agents\": [], \"unread\": 2.0}", { _ = try await $0.list() }),
+            ("{\"agents\": [], \"unread\": 1e0}", { _ = try await $0.list() }),
+        ]
+        for (body, call) in answers {
+            let server = try fake.reply(200, body)
+            let mailbox = try Mailbox(credentials: Credentials(url: server, address: "robot@owner", token: "t"),
+                                      timing: fastTiming())
+            mailboxes.append(mailbox)
+            let error = await assertKind(.offline) { try await call(mailbox) }
+            XCTAssertEqual(error?.message, MailboxError.unreadable.message, body)
+        }
+        XCTAssertEqual(jsonInt(NSNumber(value: 3)), 3)
+        XCTAssertNil(jsonInt(NSNumber(value: 3.0)))
+        XCTAssertNil(jsonInt("3"))
+    }
+
     func testALostAckResponseIsRetried() async throws {
         let mailbox = try await box()
         let consumer = try consume(mailbox)

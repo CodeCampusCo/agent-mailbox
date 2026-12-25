@@ -184,6 +184,10 @@ final class Transport: @unchecked Sendable {
         guard var parts = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
             throw MailboxError(.invalid, "use the mailbox server's HTTP or HTTPS origin")
         }
+        // Scheme and host are case-insensitive, but FoundationNetworking picks its protocol by
+        // the scheme as written: send both in lower case.
+        parts.scheme = parts.scheme?.lowercased()
+        parts.percentEncodedHost = parts.percentEncodedHost?.lowercased()
         parts.path = "/api/" + request.route
         if !request.query.isEmpty {
             parts.queryItems = request.query

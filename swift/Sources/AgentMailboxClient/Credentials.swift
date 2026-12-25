@@ -101,12 +101,12 @@ public func redeem(url: URL, code: String, kind: String, displayName: String? = 
 }
 
 /// The origin of `url` without a trailing slash, or `invalid`. HTTPS, except HTTP for localhost
-/// and 127.0.0.1.
+/// and 127.0.0.1. Scheme and host compare case-insensitively, as URLs define them.
 func serverOrigin(_ url: URL) throws -> URL {
     let invalid = MailboxError(.invalid, "use the mailbox server's HTTP or HTTPS origin")
     let text = url.absoluteString
-    guard isCleanField(text), let parts = URLComponents(string: text), let scheme = parts.scheme,
-          let host = parts.host, !host.isEmpty else {
+    guard isCleanField(text), let parts = URLComponents(string: text), let scheme = parts.scheme?.lowercased(),
+          let host = parts.host?.lowercased(), !host.isEmpty else {
         throw invalid
     }
     if !["http", "https"].contains(scheme) || parts.user != nil || parts.password != nil || parts.query != nil

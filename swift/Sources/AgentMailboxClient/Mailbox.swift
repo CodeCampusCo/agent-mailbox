@@ -211,7 +211,7 @@ public final class Mailbox: Sendable {
     /// `GET /api/list`: the caller and their owner's other agents, and the caller's unread count.
     public func list() async throws -> Directory {
         let answer = try await call("GET", "list")
-        guard let agents = answer["agents"] as? [Any], let unread = answer["unread"] as? Int else {
+        guard let agents = answer["agents"] as? [Any], let unread = jsonInt(answer["unread"]) else {
             throw MailboxError.unreadable
         }
         return Directory(agents: try agents.map { value in
@@ -231,7 +231,7 @@ public final class Mailbox: Sendable {
     }
 
     func parseRead(_ answer: [String: Any]) throws -> ReadResult {
-        guard let batch = answer["messages"] as? [Any], let remaining = answer["remaining"] as? Int else {
+        guard let batch = answer["messages"] as? [Any], let remaining = jsonInt(answer["remaining"]) else {
             throw MailboxError.unreadable
         }
         return ReadResult(messages: try batch.map { try Message(json: $0) }, remaining: remaining)
@@ -254,7 +254,7 @@ public final class Mailbox: Sendable {
         for chunk in ackChunks(unique) {
             let answer = try await retrying { () async throws -> Int in
                 let answer = try await call("POST", "mark_read", body: ["ids": chunk])
-                guard let count = answer["marked"] as? Int else {
+                guard let count = jsonInt(answer["marked"]) else {
                     throw MailboxError.unreadable
                 }
                 return count
@@ -315,6 +315,19 @@ public final class Mailbox: Sendable {
         log(.info, "retrying now")
         current.tracked?.cancel()
     }
+}
+
+/// A JSON integer as an Int, or nil. A number written with a fraction or an exponent, such as
+/// 1.0, is not an integer, as in the Python client. true and false count as 1 and 0 there too.
+func jsonInt(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber else {
+        return nil
+    }
+    let type = String(cString: number.objCType)
+    if type == "d" || type == "f" {
+        return nil
+    }
+    return value as? Int
 }
 
 /// Splits ids into lists whose mark_read body stays near ackChunkBytes. Always at least one list.
