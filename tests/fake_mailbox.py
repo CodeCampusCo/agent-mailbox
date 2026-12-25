@@ -67,7 +67,8 @@ class FakeMailbox:
                         fake.stall_release.wait()
                         return
                     if out is None:
-                        self.connection.shutdown(socket.SHUT_RDWR)
+                        with contextlib.suppress(OSError):
+                            self.connection.shutdown(socket.SHUT_RDWR)
                         return
                     status = 200
                 except Fault as e:
