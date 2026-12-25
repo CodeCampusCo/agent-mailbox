@@ -172,9 +172,10 @@ asyncio.run(main())
 Breaking out of the `async for`, or cancelling the task that runs it, stops the receive thread
 without waiting for it. `await box.close()`, which `async with` calls on exit, also waits up to
 `Timing.close_timeout` (2 s) for that thread to end. It waits by polling on the event loop, so
-other tasks keep running. After it, the calls and `messages` raise `Closed`. `Revoked` and `InUse`
-are raised from the iteration. The owner's spoken commands go out with
-`await box.send(...)`.
+other tasks keep running. Cancelling `close()` during that wait ends only the wait: the mailbox is
+closed and its worker threads are shut down all the same, so they never hold interpreter exit.
+After it, the calls and `messages` raise `Closed`. `Revoked` and `InUse` are raised from the
+iteration. The owner's spoken commands go out with `await box.send(...)`.
 
 ## Errors
 

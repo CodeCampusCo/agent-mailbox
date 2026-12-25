@@ -1257,17 +1257,20 @@ class AsyncMailbox:
     async def close(self):
         """Stop the receive loop and wait up to Timing.close_timeout for its thread to end. The
         wait polls on the event loop, so other tasks keep running and no executor is used. Every
-        later call that would make a request raises Closed."""
+        later call that would make a request raises Closed. The workers are shut down even if
+        this is cancelled during that wait, so they never hold interpreter exit."""
         box = self.mailbox
         box._close()
-        thread = box._thread
-        if thread is not None and thread is not threading.current_thread():
-            deadline = time.monotonic() + box.timing.close_timeout
-            while thread.is_alive() and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
-        if self._own:
-            self._executor.shutdown(wait=False)
-            self._acker.shutdown(wait=False)
+        try:
+            thread = box._thread
+            if thread is not None and thread is not threading.current_thread():
+                deadline = time.monotonic() + box.timing.close_timeout
+                while thread.is_alive() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+        finally:
+            if self._own:
+                self._executor.shutdown(wait=False)
+                self._acker.shutdown(wait=False)
 
     async def __aenter__(self):
         return self
