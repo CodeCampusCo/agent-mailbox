@@ -13,12 +13,12 @@ import socket
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests"))
 
-from fake_mailbox import FakeMailbox  # noqa: E402
+from fake_mailbox import FakeMailbox, LocalHTTPServer  # noqa: E402
 
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
             "storage_full", "daily_limit", "send_responses"}
@@ -47,7 +47,7 @@ class Reply:
             def log_message(self, *_):
                 pass
 
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.http = LocalHTTPServer(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d" % self.http.server_port
         threading.Thread(target=self.http.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 

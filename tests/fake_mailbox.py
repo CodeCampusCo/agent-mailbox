@@ -5,6 +5,7 @@ import json
 import math
 import re
 import socket
+import socketserver
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,18 @@ class Fault(Exception):
 
 def invalid_json_constant(value):
     raise ValueError(value)
+
+
+class LocalHTTPServer(ThreadingHTTPServer):
+    """A ThreadingHTTPServer that skips the reverse DNS lookup of its address in server_bind.
+
+    HTTPServer.server_bind sets server_name from socket.getfqdn(host), and on GitHub's hosted
+    macOS runners that lookup of 127.0.0.1 can take about 30 seconds. Nothing here reads
+    server_name, so it is set to the host as given."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 STALL = object()
@@ -108,7 +121,7 @@ class FakeMailbox:
             def log_message(self, *_):
                 pass
 
-        self.http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.http = LocalHTTPServer(("127.0.0.1", port), Handler)
         self.port = self.http.server_port
         self.url = f"http://127.0.0.1:{self.port}"
         self.running = True

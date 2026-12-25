@@ -25,8 +25,10 @@ final class FakeServer: @unchecked Sendable {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.standardError
+        let started = Date()
         try process.run()
         let first = try FakeServer.readLine(output.fileHandleForReading, &buffer)
+        FakeServer.reportIfSlow("start", since: started)
         guard let object = try JSONSerialization.jsonObject(with: first) as? [String: Any],
               let text = object["url"] as? String, let url = URL(string: text) else {
             throw FakeError("the fake server did not start")
@@ -76,7 +78,17 @@ final class FakeServer: @unchecked Sendable {
         return value is NSNull ? nil : value
     }
 
+    /// One stderr line when a start or stop of the fake takes over 2 seconds; silent otherwise.
+    private static func reportIfSlow(_ phase: String, since start: Date) {
+        let seconds = Date().timeIntervalSince(start)
+        if seconds > 2 {
+            FileHandle.standardError.write(Data("fake server: slow \(phase) (\(String(format: "%.1f", seconds)) s)\n".utf8))
+        }
+    }
+
     func stop() {
+        let started = Date()
+        defer { FakeServer.reportIfSlow("stop", since: started) }
         try? input.fileHandleForWriting.close()
         let deadline = Date().addingTimeInterval(5)
         while process.isRunning && Date() < deadline {
