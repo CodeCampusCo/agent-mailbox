@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev5"
+__version__ = "0.1.0.dev7"
 
 import argparse
 import asyncio

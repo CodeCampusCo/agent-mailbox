@@ -5,7 +5,7 @@ anything that is not one of the CLI plugins. It logs in once with a code from th
 page, then sends, lists, receives and acks mail on its own.
 
 - Python 3.11 or later, standard library only, no dependencies.
-- One module, `agent_mailbox_client.py`, version `0.1.0.dev5`.
+- One module, `agent_mailbox_client.py`, version `0.1.0.dev7`.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
