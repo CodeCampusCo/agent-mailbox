@@ -1,8 +1,11 @@
 import asyncio
+import gc
+import inspect
 import json
 import os
 import threading
 import time
+import warnings
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -10,6 +13,67 @@ from support import FAST, FakeCase, amc, until
 
 
 class Features(FakeCase):
+    def test_receive_rejects_a_coroutine_callback_before_join(self):
+        async def withdrawn(_):
+            pass
+
+        box = self.box()
+        with self.assertRaisesRegex(TypeError, "on_withdrawn"):
+            box.receive(lambda _: None, "features", on_withdrawn=withdrawn)
+        self.assertIsNone(box._thread)
+
+    def test_messages_rejects_a_coroutine_callback_before_join(self):
+        async def withdrawn(_):
+            pass
+
+        async def run():
+            async with amc.AsyncMailbox(self.creds(), timing=FAST) as box:
+                stream = box.messages("features", on_withdrawn=withdrawn)
+                try:
+                    with self.assertRaisesRegex(TypeError, "on_withdrawn"):
+                        await asyncio.wait_for(anext(stream), 2)
+                    self.assertIsNone(box.mailbox._thread)
+                finally:
+                    await stream.aclose()
+
+        asyncio.run(run())
+
+    def test_returned_coroutine_is_closed_and_leaves_notice_owed(self):
+        sender, receiver = self.box("lead@owner"), self.box()
+        mid = sender.send("robot", "Held mail")["id"]
+        receiver.read()
+        sender.withdraw(mid)
+        returned, calls = [], []
+        retry, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        async def discard():
+            pass
+
+        def withdrawn(id):
+            calls.append(id)
+            if len(calls) == 1:
+                result = discard()
+                returned.append(result)
+                return result
+            retry.set()
+            release.wait(5)
+
+        with warnings.catch_warnings(record=True) as caught, self.assertLogs(amc.log, "ERROR") as logged:
+            warnings.simplefilter("always", RuntimeWarning)
+            receiver.receive(lambda _: None, "features", on_withdrawn=withdrawn)
+            self.assertTrue(retry.wait(3))
+            self.assertEqual(inspect.getcoroutinestate(returned[0]), inspect.CORO_CLOSED)
+            returned.clear()
+            gc.collect()
+            self.assertFalse(any("was never awaited" in str(item.message) for item in caught))
+            self.assertEqual(calls, [mid, mid])
+            self.assertEqual(self.calls("mark_read"), 0)
+            self.assertEqual(sender.withdraw(mid)["recipients"][0]["outcome"], "notice_owed")
+            release.set()
+            self.assertTrue(until(lambda: self.calls("mark_read") == 1))
+        self.assertIn("callback returned an awaitable", logged.output[0])
+
     def test_message_fields_and_send_replay(self):
         sender, recipient = self.box("lead@owner"), self.box()
         parent = sender.send("robot", "Question")["id"]

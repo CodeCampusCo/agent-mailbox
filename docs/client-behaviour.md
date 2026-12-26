@@ -70,6 +70,8 @@ message is handled: do slow work (speech, a display) outside the wait loop.
   A plain ack leaves the notice owed. If applying a notice fails, leave it owed and try again
   when it appears in a later answer.
   Make notice handling safe to repeat for the same id, including after a restart.
+  The Python SDK requires a plain function for `on_withdrawn` in both receive forms.
+  An async function raises `TypeError`.
 - Use `POST /api/activity` with `{session, activity}` to report `"idle"`, `"working"` or
   `"waiting"`. Send null to clear it. Remember your value and send it again after every join.
   An activity call on a session without a live lease returns null and stores nothing.

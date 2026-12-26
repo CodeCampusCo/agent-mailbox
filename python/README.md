@@ -128,7 +128,8 @@ state. A callback that raises leaves the notice owed for a later answer.
 `withdrawals_supported` reports whether the most recent opted-in answer carried the
 `withdrawn` field.
 
-In both receive forms, the callback must tolerate repeated calls for the same id. A notice
+In both receive forms, `on_withdrawn` must be a plain function. An async function raises
+`TypeError`. The callback must tolerate repeated calls for the same id. A notice
 can arrive again while confirmation is in flight, after a lost response, or after a restart.
 
 `box.set_activity("idle")`, `box.set_activity("working")` and `box.set_activity("waiting")`

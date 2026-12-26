@@ -16,6 +16,7 @@ import decimal
 import getpass
 import hashlib
 import http.client
+import inspect
 import json
 import logging
 import math
@@ -858,6 +859,8 @@ class Mailbox:
     def receive(self, handler, session, on_state=None, on_withdrawn=None):
         """Start the receive loop in a daemon thread. `handler(message)` runs on a second daemon
         thread, one message at a time, so a slow handler never stalls waits or lease renewal."""
+        if inspect.iscoroutinefunction(on_withdrawn):
+            raise TypeError("on_withdrawn must be a plain function")
         handoff = queue.SimpleQueue()
 
         def dispatch(stop):
@@ -933,7 +936,13 @@ class Mailbox:
     @staticmethod
     def _notify_withdrawal(notice, callback):
         try:
-            callback(notice.id)
+            result = callback(notice.id)
+            if inspect.isawaitable(result):
+                close = getattr(result, "close", None)
+                if callable(close):
+                    close()
+                log.error("on_withdrawn failed on %s: callback returned an awaitable", notice.id)
+                return False
         except Exception as error:
             log.error("on_withdrawn failed on %s: %s", notice.id, type(error).__name__)
             return False
@@ -1436,6 +1445,8 @@ class AsyncMailbox:
     async def messages(self, session, on_state=None, on_withdrawn=None):
         """Yield messages from the receive loop. Ending the iteration early, by break or by
         cancelling the task, stops the receive thread. Revoked and InUse are raised here."""
+        if inspect.iscoroutinefunction(on_withdrawn):
+            raise TypeError("on_withdrawn must be a plain function")
         loop = asyncio.get_running_loop()
         inbox = asyncio.Queue()
         end = object()
