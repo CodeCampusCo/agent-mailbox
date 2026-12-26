@@ -14,6 +14,7 @@ The Python client in [python/](https://github.com/CodeCampusCo/agent-mailbox/tre
 ## Changes in 0.2.1
 
 Confirming a withdrawal resumes reading mail behind the wait cursor even if the plain ack fails or is skipped.
+Redeem rejects malformed Bearer tokens in login responses.
 
 ## Changes in 0.2.0
 

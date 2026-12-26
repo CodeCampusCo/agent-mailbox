@@ -104,6 +104,29 @@ final class LoginTests: FakeCase {
         XCTAssertTrue(lost?.message.contains("new code") == true)
     }
 
+    func testRedeemRejectsInvalidBearerTokensWithoutOverwritingCredentials() async throws {
+        let existing = try await creds()
+        let file = tmp.appendingPathComponent("robot.json")
+        for token in ["emoji😀", "line\nbreak", "has space", "has:colon", "a=b", "==="] {
+            try existing.save(to: file)
+            let original = try Data(contentsOf: file)
+            let reply = try JSONSerialization.data(withJSONObject: ["token": token, "address": existing.address])
+            let server = try fake.reply(200, String(decoding: reply, as: UTF8.self))
+            let error = await assertKind(.offline) {
+                let replacement = try await redeem(url: server, code: "code", kind: "robot")
+                try replacement.save(to: file)
+            }
+            XCTAssertTrue(error?.message.contains("could not read") == true)
+            XCTAssertTrue(try Data(contentsOf: file) == original, "malformed redeem reply overwrote credentials")
+        }
+
+        let valid = "Az09-._~+/=="
+        let reply = try JSONSerialization.data(withJSONObject: ["token": valid, "address": existing.address])
+        let server = try fake.reply(200, String(decoding: reply, as: UTF8.self))
+        let credentials = try await redeem(url: server, code: "code", kind: "robot")
+        XCTAssertEqual(credentials.token, valid)
+    }
+
     func testControlCharactersInCredentialsAreInvalid() throws {
         let url = fake.url.absoluteString
         let cases: [(String, String, String)] = [

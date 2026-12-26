@@ -93,7 +93,10 @@ public func redeem(url: URL, code: String, kind: String, displayName: String? = 
         throw MailboxError(.offline, "could not finish the login; if the code was used, ask the owner for a new code",
                            status: error.status, code: error.code)
     }
-    guard let token = result["token"] as? String, !token.isEmpty, let address = result["address"] as? String,
+    // Bearer token syntax requires ASCII token68 characters followed by optional padding.
+    guard let token = result["token"] as? String,
+          token.range(of: #"\A[A-Za-z0-9._~+/-]+=*\z"#, options: .regularExpression) != nil,
+          let address = result["address"] as? String,
           address.contains("@") else {
         throw MailboxError(.offline, "could not read the mailbox server's login response; ask the owner for a new code")
     }
