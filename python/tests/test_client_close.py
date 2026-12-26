@@ -172,7 +172,9 @@ class Retries(FakeCase):
 
 
     def test_cancelling_async_close_while_it_waits_for_the_receive_thread_still_shuts_the_workers(self):
-        box = amc.AsyncMailbox(self.creds(), timing=FAST)
+        box = amc.AsyncMailbox(self.creds(), state_dir=self.tmp, timing=FAST)
+        self.send("lead@owner", "robot", "Start the handoff worker")
+        workers = (box._executor, box._acker, box._receiver)
         original, lingering = box.mailbox._call, threading.Event()
 
         def slow_to_end(method, route, **kwargs):
@@ -185,13 +187,17 @@ class Retries(FakeCase):
         self.addCleanup(lingering.set)
 
         async def main():
-            await box.list()  # both workers have a thread: the exit hook would join them
+            await box.list()
             await box.ack([])
+            received = asyncio.Event()
 
             async def consume():
                 async for _ in box.messages("robot"):
-                    pass
+                    received.set()
             consumer = asyncio.create_task(consume())
+            await asyncio.wait_for(received.wait(), 2)
+            for worker in workers:  # all three started, so the exit hook would join them
+                self.assertIn(worker, amc._open_workers)
             while not self.fake.waiters:
                 await asyncio.sleep(0.01)
             closing = asyncio.create_task(box.close())
@@ -203,9 +209,9 @@ class Retries(FakeCase):
             lingering.set()
             await consumer
         asyncio.run(main())
-        self.assertTrue(box._executor._shut and box._acker._shut)
-        self.assertNotIn(box._executor, amc._open_workers)
-        self.assertNotIn(box._acker, amc._open_workers)
+        for worker in workers:
+            self.assertTrue(worker._shut)
+            self.assertNotIn(worker, amc._open_workers)
         with self.assertRaises(amc.Closed):
             asyncio.run(box.list())
 
