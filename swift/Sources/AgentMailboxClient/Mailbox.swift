@@ -80,7 +80,6 @@ struct Core {
     var withdrawalsSupported = false
     var withdrawalWarningAt = -Double.infinity
     var activity: ActivitySetting?
-    var outbox: [SendEntry] = []
 }
 
 enum LoopSignal: Error {
@@ -103,7 +102,6 @@ public final class Mailbox: Sendable {
     let hooks: Hooks
     let transport: Transport
     let core = Locked(Core())
-    let stateFile: StateFile?
     let activityGate = ActivityGate()
     let closing = Event()  // set by close(): ends the backoff of a send or ack at once
 
@@ -118,15 +116,7 @@ public final class Mailbox: Sendable {
         try self.init(credentials: credentials, kind: kind, displayName: displayName, timing: timing, hooks: Hooks())
     }
 
-    /// Keeps unacked IDs and unsent messages in a directory dedicated to this mailbox.
-    public convenience init(credentials: Credentials, kind: String = "custom", displayName: String? = nil,
-                            timing: Timing = Timing(), stateDirectory: URL) throws {
-        try self.init(credentials: credentials, kind: kind, displayName: displayName, timing: timing, hooks: Hooks(),
-                      stateDirectory: stateDirectory)
-    }
-
-    init(credentials: Credentials, kind: String, displayName: String?, timing: Timing, hooks: Hooks,
-         stateDirectory: URL? = nil) throws {
+    init(credentials: Credentials, kind: String, displayName: String?, timing: Timing, hooks: Hooks) throws {
         try timing.validate()
         if kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw MailboxError(.invalid, "kind must be a nonblank label")
@@ -137,14 +127,6 @@ public final class Mailbox: Sendable {
         self.timing = timing
         self.hooks = hooks
         self.transport = Transport(origin: credentials.url)
-        self.stateFile = try stateDirectory.map { try StateFile(directory: $0, address: credentials.address) }
-        if let stateFile {
-            let saved = try stateFile.load()
-            core.withLock { c in
-                c.delivered = Set(saved.delivered)
-                c.outbox = saved.outbox
-            }
-        }
     }
 
     deinit {
@@ -233,33 +215,24 @@ public final class Mailbox: Sendable {
         if let re, !isMessageID(re) {
             throw MailboxError(.invalid, "Invalid message id")
         }
-        try checkOpen()
-        let entry = SendEntry(to: recipients, text: text, clientID: clientID, urgency: urgency, re: re)
-        try record(entry)
-        return try await send(entry, fresh: true)
-    }
-
-    func send(_ entry: SendEntry, fresh: Bool, run: Run? = nil) async throws -> SendResult {
-        let track = run.map { tracker($0, interruptible: false) }
+        var body: [String: Any] = ["to": recipients, "text": text, "client_id": clientID]
+        body["urgency"] = urgency?.rawValue
+        body["re"] = re
         do {
             let result = try await retrying { () async throws -> SendResult in
-                if entry.urgency != nil || entry.re != nil {
-                    try await requireFeatures(track: track)
+                if urgency != nil || re != nil {
+                    try await requireFeatures()
                 }
-                let answer = try await call("POST", "send", body: entry.body, track: track)
+                let answer = try await call("POST", "send", body: body)
                 guard let id = answer["id"] as? String, let recipients = answer["recipients"] as? [Any] else {
                     throw MailboxError(.offline, "could not read the mailbox server's answer to a send")
                 }
                 return SendResult(id: id, recipients: try recipients.map { try Presence(json: $0) })
             }
-            try drop(entry)
             log(.info, "sent \(result.id)")
             return result
         } catch var error as MailboxError {
-            if !keepsOutboxEntry(error, fresh: fresh) {
-                try drop(entry)
-            }
-            error.clientID = entry.clientID
+            error.clientID = clientID
             throw error
         }
     }
@@ -319,7 +292,6 @@ public final class Mailbox: Sendable {
             core.withLock { c in
                 c.acked.formUnion(chunk)
                 c.delivered.subtract(chunk)
-                persistDelivered(c)
                 c.acks += 1
                 blocked = blocked || !c.hidden.isEmpty || c.incomplete
             }

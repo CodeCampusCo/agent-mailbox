@@ -65,41 +65,22 @@ final class FeatureTests: FakeCase {
         XCTAssertEqual(try fake.calls("list"), 6)
     }
 
-    func testOutboxResendsEntriesWithAndWithoutFeatures() async throws {
-        let credentials = try await creds()
-        var timing = fastTiming()
-        timing.sendAttempts = 1
-        var hooks = Hooks()
-        hooks.before = { route in
-            if route == "send" { throw MailboxError.offline }
-        }
-        let original = try Mailbox(credentials: credentials, kind: "robot", displayName: nil, timing: timing,
-                                   hooks: hooks, stateDirectory: tmp)
+    func testFeatureSendRetryKeepsClientIDAndFields() async throws {
         let lead = try await box("lead@owner")
+        let robot = try await box()
         let parent = try await lead.send(to: ["robot"], text: "question")
-        _ = await assertKind(.offline) { _ = try await original.send(to: ["lead"], text: "plain", clientID: "old") }
-        _ = await assertKind(.offline) {
-            _ = try await original.send(to: ["lead"], text: "urgent", clientID: "new", urgency: .urgent, re: parent.id)
-        }
-        original.close()
-        let restarted = try Mailbox(credentials: credentials, timing: timing, stateDirectory: tmp)
-        defer { restarted.close() }
-        try fake.set("old_server", true)
-        _ = await assertKind(.unsupported) { _ = try await restarted.resendOutbox() }
-        _ = await assertKind(.unsupported) {
-            _ = try await restarted.send(to: ["lead"], text: "rejected", clientID: "fresh", urgency: .normal)
-        }
-        try fake.set("old_server", false)
-        let resent = try await restarted.resendOutbox()
-        XCTAssertEqual(resent.count, 1)
-        let empty = try await restarted.resendOutbox()
-        XCTAssertTrue(empty.isEmpty)
-        let bodies = try fake.bodies("send").filter { ["old", "new", "fresh"].contains($0["client_id"] as? String ?? "") }
-        XCTAssertEqual(bodies.compactMap { $0["client_id"] as? String }, ["old", "new"])
-        XCTAssertNil(bodies.first?["urgency"])
-        XCTAssertNil(bodies.first?["re"])
-        XCTAssertEqual(bodies.last?["urgency"] as? String, "urgent")
-        XCTAssertEqual(bodies.last?["re"] as? String, parent.id)
+        try fake.set("drop_send", true)
+        let reply = try await robot.send(to: ["lead"], text: "urgent", urgency: .urgent, re: parent.id)
+
+        let attempts = try fake.bodies("send").filter { $0["urgency"] as? String == "urgent" }
+        XCTAssertEqual(attempts.count, 2)
+        let clientIDs = attempts.compactMap { $0["client_id"] as? String }
+        XCTAssertEqual(clientIDs.count, 2)
+        XCTAssertEqual(Set(clientIDs).count, 1)
+        XCTAssertEqual(attempts.compactMap { $0["re"] as? String }, [parent.id, parent.id])
+        XCTAssertEqual(try fake.calls("list"), 1)
+        let received = try await lead.read().messages
+        XCTAssertEqual(received.map(\.id), [reply.id])
     }
 
     func testWithdrawalDropsQueuedMailAndWaitsForNextPullAndCallbackSuccess() async throws {
@@ -193,37 +174,6 @@ final class FeatureTests: FakeCase {
         let removed = await until { robot.unreachable == nil && notices.all == [hidden] }
         XCTAssertTrue(removed)
         XCTAssertEqual(consumer.ids, [first])
-    }
-
-    func testStateFileWriteFailureDuringConfirmationDoesNotEndIteration() async throws {
-        let lead = try await box("lead@owner")
-        let credentials = try await creds()
-        let warnings = Collected<String>()
-        var hooks = Hooks()
-        hooks.log = { level, line in
-            if level == .warning { warnings.append(line) }
-        }
-        let robot = try Mailbox(credentials: credentials, kind: "robot", displayName: nil, timing: fastTiming(),
-                                hooks: hooks, stateDirectory: tmp)
-        mailboxes.append(robot)
-        let consumer = Consumer(try robot.messages(session: "robot", onWithdrawn: { _ in }))
-        consumers.append(consumer)
-        let id = try await lead.send(to: ["robot"], text: "first").id
-        let received = await until { consumer.ids == [id] }
-        XCTAssertTrue(received)
-        let file = tmp.appendingPathComponent("state.json")
-        try FileManager.default.removeItem(at: file)
-        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
-
-        _ = try await lead.withdraw(id: id)
-        let warned = await until { warnings.all.contains { $0.contains("after confirming withdrawal") } }
-        XCTAssertTrue(warned)
-        XCTAssertTrue(robot.unacked().isEmpty)
-        let next = try await lead.send(to: ["robot"], text: "second").id
-        let continued = await until { consumer.ids == [id, next] }
-        XCTAssertTrue(continued)
-        let state = try await lead.delivery(id: id)
-        XCTAssertNotNil(state.recipients.first?.noticeConfirmedAt)
     }
 
     func testMissingWithdrawnWarnsOncePerMinuteAndKeepsReceiving() async throws {

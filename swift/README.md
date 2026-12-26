@@ -119,8 +119,8 @@ let result = try await box.send(to: ["lead", "shop@owner"], text: "The front doo
   arrives from the drain reads between retries.
 - `send` checks 1 to 20 addresses and nonblank text of at most 16,384 UTF-8 bytes. It makes a
   client ID and reuses it when it retries, so a retried send arrives once. A failed send's error
-  carries `clientID`; pass it back to retry. By default, keep your own client ID across
-  restarts if a send must survive one. Use a state directory to let the SDK do this for you.
+  carries `clientID`; pass it back to retry. Keep your own client ID across restarts if a
+  send must survive one.
 - `ack` drops repeated ids and sends the rest in chunks below the server's body limit, one
   `mark_read` request per chunk. It retries a chunk only on `offline` (a network failure, a
   timeout, an unreadable answer, or a 5xx other than `updating`), so an ack whose answer was lost
@@ -176,16 +176,6 @@ Use `try await box.setActivity("working")` to set the receive session's activity
 accepts `"idle"`, `"working"`, `"waiting"` and `nil` to clear it. The SDK remembers a successful
 setting and restores it after every join. `list()` exposes the server's aggregate value in
 `Agent.activity` while the agent is reachable.
-
-### State directory
-
-Supply a file URL as `stateDirectory` in
-`Mailbox(credentials:kind:displayName:timing:stateDirectory:)` to persist handed-on ids and
-the send outbox. Use one directory per mailbox, with a single client instance writing it.
-The outbox stores message text and client IDs until the send is resolved. The receive loop
-tries pending sends when it starts. Call `try await box.resendOutbox()` to retry explicitly.
-A fresh feature send rejected as unsupported leaves the outbox. An existing entry that needs
-new server support stays in the outbox for a later resend.
 
 ### Sleep and wake
 

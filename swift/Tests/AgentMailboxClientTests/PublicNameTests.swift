@@ -25,6 +25,10 @@ final class PublicNameTests: XCTestCase {
         let _: AgentMailboxClient.DeliveryState.Type = AgentMailboxClient.DeliveryState.self
         let _: AgentMailboxClient.DeliveryState.Recipient.Type = AgentMailboxClient.DeliveryState.Recipient.self
         let _: Presence.Type = Presence.self
+
+        XCTAssertEqual(AgentMailboxClient.Urgency.normal.rawValue, "normal")
+        XCTAssertEqual(AgentMailboxClient.Urgency.urgent.rawValue, "urgent")
+        XCTAssertEqual(AgentMailboxClient.MailboxError.Kind.unsupported.rawValue, "unsupported")
     }
 
     func testVersion() {

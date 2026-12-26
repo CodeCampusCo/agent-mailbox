@@ -1,6 +1,6 @@
 import Foundation
 
-public enum Urgency: String, Sendable, Codable {
+public enum Urgency: String, Sendable {
     case normal, urgent
 }
 

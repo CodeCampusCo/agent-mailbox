@@ -322,7 +322,6 @@ extension Mailbox {
             c.queued.remove(message.id)
             if !c.acked.contains(message.id) {
                 c.delivered.insert(message.id)
-                persistDelivered(c)
             }
             return true
         }
@@ -491,13 +490,7 @@ extension Mailbox {
                 log(.warning, "could not ack withdrawn message \(id)")
             }
             // The notice is already confirmed, so clear local state even if ack failed.
-            let saved = core.withLock { c in
-                c.delivered.remove(id)
-                return persistDelivered(c)
-            }
-            if !saved {
-                log(.warning, "could not save mailbox state after confirming withdrawal \(id)")
-            }
+            _ = core.withLock { $0.delivered.remove(id) }
         }
     }
 
@@ -525,7 +518,6 @@ extension Mailbox {
         var degraded = false  // a failure was reported and no wait has completed since
         var cursor = firstID
         var joined = false
-        var resent = false
         var leaseAt = 0.0
         var needDrain = true
 
@@ -554,10 +546,6 @@ extension Mailbox {
                         if !degraded {
                             try report(.ok)
                         }
-                    }
-                    if !resent {
-                        _ = try await resendOutbox(run: run)
-                        resent = true
                     }
                     if needDrain || takeWake(run) {
                         core.withLock { c in
