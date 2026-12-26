@@ -32,6 +32,12 @@ class Redeem(FakeCase):
                 credentials = amc.redeem(self.fake.url, self.code("robot@owner"), "robot", timeout=timeout)
                 self.assertEqual(credentials.address, "robot@owner")
 
+    def test_redeem_returns_completed_answer_observed_after_deadline(self):
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 0, 11]
+        with patch.object(amc, "time", clock):
+            self.assertEqual(self.creds().address, "robot@owner")
+
     def test_redeem_worker_is_not_joined_at_exit(self):
         exit_workers = Mock(wraps=set())
         with patch.object(amc, "_open_workers", exit_workers):

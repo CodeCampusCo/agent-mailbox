@@ -500,8 +500,6 @@ def redeem(url, code, kind, display_name=None, *, timeout=10):
             except TimeoutError:
                 if remaining <= threading.TIMEOUT_MAX:
                     raise
-        if time.monotonic() >= deadline:
-            raise TimeoutError
     except Offline as error:
         raise Offline(login_failed, status=error.status, code=error.code) from None
     except TimeoutError:
