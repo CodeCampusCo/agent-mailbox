@@ -45,6 +45,9 @@ class FakeMailbox:
         self.wake = threading.Condition()
         self.waiters = Counter()
         self.last_held_wait, self.last_activity, self.token_sources = {}, {}, {}
+        self.activities = {}
+        self.old_server = False
+        self.unknown_paths = set()
         self.drop_wait = 0
         self.cut_waits = False  # a proxy that cuts every wait while other requests pass
         self.drop_send = False
@@ -153,7 +156,7 @@ class FakeMailbox:
             self.wake.notify_all()
 
     def unread(self, address):
-        return [m for m in self.mail if address in m["to"] and address not in m["read"]]
+        return [m for m in self.mail if address in m["to"] and address not in m["read"] and not m["withdrawn_at"]]
 
     @property
     def active(self):
@@ -197,6 +200,33 @@ class FakeMailbox:
             self.agents[address]["last_seen"] = self.stamp(now)
             self.last_activity[address] = now
 
+    def activity(self, address):
+        if self.live(address):
+            now = self.now()
+            values = {value for key, value in self.activities.items()
+                      if key[0] == address and self.leases.get(key, (None, 0))[1] > now}
+            for value in ("waiting", "working", "idle"):
+                if value in values:
+                    return value
+        return None
+
+    def message(self, mid):
+        if not isinstance(mid, str) or not re.fullmatch(r"[0-9]{16}", mid) or int(mid) > 2**53 - 1:
+            raise Fault(400, "invalid", "Invalid message id")
+        return next((m for m in self.mail if m["id"] == mid), None)
+
+    def notices(self, address):
+        return sorted((m for m in self.mail if m["withdrawn_at"] and address in m["seen"]
+                       and address not in m["confirmed"]), key=lambda m: (address in m["notice_sent"], m["id"]))
+
+    def with_notices(self, result, address, opted_in):
+        if opted_in:
+            notices = self.notices(address)[:100]
+            for message in notices:
+                message["notice_sent"].add(address)
+            result["withdrawn"] = [{"id": message["id"]} for message in notices]
+        return result
+
     @staticmethod
     def stamp(timestamp):
         return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -219,19 +249,26 @@ class FakeMailbox:
             "join": ("POST", {"session", "kind"}),
             "send": ("POST", {"to", "text", "client_id"}),
             "read": ("POST", set()),
-            "mark_read": ("POST", {"ids"}),
+            "mark_read": ("POST", {"ids"} if self.old_server else set()),
             "list": ("GET", set()),
             "wait": ("GET", {"session"}),
         }
+        if not self.old_server:
+            shapes.update(withdraw=("POST", {"id"}), delivery=("GET", {"id"}),
+                          activity=("POST", {"session", "activity"}))
         verb, required = shapes.get(route, ("", set()))
-        if method != verb or path != "/api/" + route:
-            raise Fault(400, "invalid")
+        if not verb or path != "/api/" + route or route in self.unknown_paths:
+            raise Fault(400, "invalid", "Unknown API path")
+        if method != verb:
+            raise Fault(400, "invalid", f"Expected {verb} for this API path")
         if self.updating:
             raise Fault(503, "updating", "The mailbox is updating. Try again in a few minutes.")
         address = self.active_address(token)
         if route != "redeem":
             if not address:
                 raise Fault(401, "unauthorized")
+            if route in ("activity", "withdraw", "delivery") and self.agents[address]["role"] != "agent":
+                raise Fault(403, "refused")
             self.touch(address)
         if method == "POST":
             if len(args) > 128 * 1024:
@@ -261,26 +298,56 @@ class FakeMailbox:
             self.tokens[token] = address
             self.update_agent(address, args)
             return {"token": token, "address": address}
-        if route in ("join", "wait"):
+        if route in ("join", "wait", "activity"):
             session = args["session"]
-            if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
-                raise Fault(400, "invalid")
+            if not isinstance(session, str):
+                raise Fault(400, "invalid", "session must be a string")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
+                raise Fault(400, "invalid", "Invalid session")
         if route == "join":
             if "force" in args and not isinstance(args["force"], bool):
                 raise Fault(400, "invalid")
             if not args.get("force") and self.live_sessions(address) - {session}:
                 raise Fault(409, "in_use", f"{address} is in use")
             self.leases[address, session] = token, self.now() + 60
+            self.activities.pop((address, session), None)
             self.update_agent(address, args)
             return {"address": address}
         if route == "send":
             return self.send(address, args)
         if route == "list":
             return {"agents": [{k: agent[k] for k in ("display_name", "kind", "card")}
-                               | self.presence(addr) for addr, agent in sorted(self.agents.items())
+                               | self.presence(addr) | ({} if self.old_server else {"activity": self.activity(addr)})
+                               for addr, agent in sorted(self.agents.items())
                                if self.visible(address, addr) and agent["active"] and agent["role"] == "agent"],
                     "unread": len(self.unread(address))}
+        if route == "activity":
+            value = args["activity"]
+            if value not in ("idle", "working", "waiting", None):
+                raise Fault(400, "invalid", "activity must be idle, working, waiting or null")
+            key = address, session
+            if self.leases.get(key, (None, 0))[1] <= self.now():
+                return {"activity": None}
+            self.activities[key] = value
+            return {"activity": value}
+        if route in ("withdraw", "delivery"):
+            message = self.message(args["id"])
+            if message is None or message["from"] != address:
+                raise Fault(400, "invalid", "Unknown message id")
+            if route == "delivery":
+                return {"id": message["id"], "recipients": [
+                    {"address": target, "fetched_at": message["fetched_at"].get(target),
+                     "acked_at": message["acked_at"].get(target), "withdrawn_at": message["withdrawn_at"],
+                     "notice_confirmed_at": message["confirmed"].get(target)} for target in message["to"]]}
+            if not message["withdrawn_at"]:
+                message["withdrawn_at"] = self.stamp(self.now())
+                self.wake.notify_all()
+            return {"id": message["id"], "withdrawn_at": message["withdrawn_at"], "recipients": [
+                {"address": target, "outcome": "notice_confirmed" if target in message["confirmed"] else
+                 "notice_owed" if target in message["seen"] else "removed"} for target in message["to"]]}
         if route == "read":
+            if not self.old_server and "withdrawals" in args and args["withdrawals"] is not True:
+                raise Fault(400, "invalid", "withdrawals must be true")
             limit = args.get("limit", 50)
             if type(limit) not in (int, float) or not 1 <= limit <= 2**53 - 1 or limit != int(limit):
                 raise Fault(400, "invalid")
@@ -291,22 +358,37 @@ class FakeMailbox:
                 messages.append({k: m[k] for k in ("id", "from", "from_name", "to", "sent_at", "text")})
                 messages[-1]["seen_before"] = address in m["seen"]
                 m["seen"].add(address)
-            return {"messages": messages, "remaining": max(0, len(unread) - limit)}
+                m["fetched_at"].setdefault(address, self.stamp(self.now()))
+                if not self.old_server:
+                    messages[-1].update(urgency=m["urgency"], re=m["re"])
+            return self.with_notices({"messages": messages, "remaining": max(0, len(unread) - limit)},
+                                     address, not self.old_server and args.get("withdrawals") is True)
         if route == "mark_read":
             if self.fail_mark:
                 raise Fault(503, "unavailable")
-            ids = args["ids"]
-            if not isinstance(ids, list) or any(not isinstance(item, str) for item in ids):
+            confirms = not self.old_server and "withdrawn" in args
+            if "ids" not in args and not confirms:
+                raise Fault(400, "invalid")
+            ids, withdrawn = args.get("ids", []), args.get("withdrawn", []) if confirms else []
+            if (not isinstance(ids, list) or any(not isinstance(item, str) for item in ids)
+                    or not isinstance(withdrawn, list) or any(not isinstance(item, str) for item in withdrawn)):
                 raise Fault(400, "invalid")
             marked = 0
             for m in self.unread(address):
                 if m["id"] in ids and address in m["seen"]:
                     m["read"].add(address)
+                    m["acked_at"][address] = self.stamp(self.now())
                     marked += 1
+            result = {"marked": marked}
+            if confirms:
+                confirmed = [m for m in self.notices(address) if m["id"] in withdrawn]
+                for m in confirmed:
+                    m["confirmed"][address] = self.stamp(self.now())
+                result["confirmed"] = len(confirmed)
             if self.drop_mark:
                 self.drop_mark = False
                 return CUT
-            return {"marked": marked}
+            return result
         return self.wait(address, token, args)
 
     def update_agent(self, address, args):
@@ -332,11 +414,17 @@ class FakeMailbox:
             name, sep, owner = target.partition("@")
             targets.append(self.name(name) + "@" + (self.name(owner) if sep else address.split("@")[1]))
         to = list(dict.fromkeys(targets))
+        urgency = "normal" if self.old_server else args.get("urgency", "normal")
+        parent_id = None if self.old_server else args.get("re")
+        if urgency not in ("urgent", "normal"):
+            raise Fault(400, "invalid", "urgency must be urgent or normal")
+        has_parent = not self.old_server and "re" in args
+        parent = self.message(parent_id) if has_parent else None
         key = address, cid
         if key in self.sends:
-            first_to, first_body, result = self.sends[key]
-            if set(to) != set(first_to) or body != first_body:
-                raise Fault(400, "invalid")
+            first_to, first_body, first_urgency, first_parent, result = self.sends[key]
+            if set(to) != set(first_to) or (body, urgency, parent_id) != (first_body, first_urgency, first_parent):
+                raise Fault(400, "invalid", "client_id was already used for another message")
             return self.send_response(result)
         try:
             size = len(body.encode())
@@ -346,6 +434,10 @@ class FakeMailbox:
             raise Fault(400, "invalid")
         if size > 16384:
             raise Fault(413, "too_large")
+        if has_parent and (parent is None or (parent["from"] != address and
+                           (address not in parent["to"] or
+                            (parent["withdrawn_at"] and address not in parent["seen"])))):
+            raise Fault(400, "invalid", "Unknown message id")
         for target in to:
             if not self.visible(address, target) or target not in self.agents:
                 redacted = re.sub(r"[a-f0-9]{64}", "[redacted]", target)
@@ -364,9 +456,11 @@ class FakeMailbox:
             raise Fault(507, "storage_full")
         mid = f"{len(self.mail) + 1:016d}"
         self.mail.append({"id": mid, "from": address, "from_name": self.agents[address]["display_name"],
-                          "to": to, "sent_at": self.stamp(now), "day": day, "text": body, "seen": set(), "read": set()})
+                          "to": to, "sent_at": self.stamp(now), "day": day, "text": body, "seen": set(), "read": set(),
+                          "urgency": urgency, "re": parent_id, "withdrawn_at": None, "notice_sent": set(),
+                          "confirmed": {}, "fetched_at": {}, "acked_at": {}})
         result = {"id": mid, "recipients": [self.presence(a) for a in to]}
-        self.sends[key] = to, body, result
+        self.sends[key] = to, body, urgency, parent_id, result
         self.wake.notify_all()
         if self.drop_send:
             self.drop_send = False
@@ -390,6 +484,9 @@ class FakeMailbox:
                 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", hold) or not math.isfinite(float(hold))):
             raise Fault(400, "invalid")
         hold = float(hold)
+        if not self.old_server and "withdrawals" in args and args["withdrawals"] != "1":
+            raise Fault(400, "invalid", "withdrawals must be 1")
+        opted_in = not self.old_server and args.get("withdrawals") == "1"
         if self.cut_waits:
             return CUT
         key = address, args["session"]
@@ -399,12 +496,19 @@ class FakeMailbox:
         if hold:
             self.last_held_wait[address] = self.now()
         if hold or key[1] in sessions:
+            if self.leases.get(key, (None, 0))[1] <= self.now():
+                self.activities.pop(key, None)
             self.leases[key] = token, self.now() + 60
         def pending():
-            return [{"id": m["id"], "from": m["from"]} for m in self.unread(address) if m["id"] > after]
+            fields = ("id", "from") if self.old_server else ("id", "from", "urgency", "re")
+            return [{field: m[field] for field in fields} for m in self.unread(address) if m["id"] > after]
+
+        def unsent():
+            return opted_in and any(address not in m["notice_sent"] for m in self.notices(address))
+
         initial = pending()
-        if initial or not hold:
-            return {"pending": initial}
+        if initial or not hold or unsent():
+            return self.with_notices({"pending": initial}, address, opted_in)
         if self.stall_wait:
             self.stall_wait = False
             return STALL
@@ -419,9 +523,9 @@ class FakeMailbox:
                     return CUT
                 items = pending()
                 left = until - time.monotonic()
-                if items or left <= 0:
+                if items or left <= 0 or unsent():
                     self.touch(address)
-                    return {"pending": items}
+                    return self.with_notices({"pending": items}, address, opted_in)
                 self.wake.wait(left)
             return None
         finally:

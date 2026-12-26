@@ -179,7 +179,7 @@ class FakeContract(FakeCase):
             sent = keys(self.wire("send", body, lead), "id recipients")
             self.assertEqual(set(sent["recipients"][0]), {"address", "live", "last_seen", "reach", "status"})
             pending = keys(waiting.result(), "pending")["pending"]
-        self.assertEqual(pending, [{"id": sent["id"], "from": "lead@owner"}])
+        self.assertEqual(pending, [{"id": sent["id"], "from": "lead@owner", "urgency": "normal", "re": None}])
         self.assertEqual(self.wire("send", body, lead), (200, sent))
         self.assertEqual(keys(self.wire("wait", token=one, session="a", hold=0, after=sent["id"]),
                               "pending")["pending"], [])
@@ -190,13 +190,14 @@ class FakeContract(FakeCase):
         self.assertEqual(keys(self.wire("mark_read", {"ids": [sent["id"]]}, one), "marked")["marked"], 0)
         got = keys(self.wire("read", {"limit": 1}, one), "messages remaining")["messages"]
         self.assertEqual(len(got), 1)
-        self.assertEqual(set(got[0]), set("id from from_name to sent_at text seen_before".split()))
+        self.assertEqual(set(got[0]), set("id from from_name to sent_at text seen_before urgency re".split()))
         self.assertFalse(got[0]["seen_before"])
         self.assertTrue(self.wire("read", {}, one)[1]["messages"][0]["seen_before"])
         self.assertEqual(self.wire("mark_read", {"ids": [sent["id"]]}, one)[1], {"marked": 1})
         self.assertEqual(self.wire("mark_read", {"ids": [sent["id"]]}, one)[1], {"marked": 0})
         listed = keys(self.wire("list", token=one), "agents unread")
-        self.assertEqual(set(listed["agents"][0]), set("address display_name kind live last_seen card reach status".split()))
+        self.assertEqual(set(listed["agents"][0]),
+                         set("address display_name kind live last_seen card reach status activity".split()))
         self.fake.storage_full = True
         error(self.wire("send", dict(body, client_id="full"), lead), 507, "storage_full")
         self.fake.storage_full = False

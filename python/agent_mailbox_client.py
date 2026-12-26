@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev4"
+__version__ = "0.1.0.dev5"
 
 import argparse
 import asyncio
@@ -16,6 +16,7 @@ import decimal
 import getpass
 import hashlib
 import http.client
+import inspect
 import json
 import logging
 import math
@@ -31,11 +32,12 @@ import threading
 import time
 import uuid
 from concurrent.futures import Executor, Future
+from functools import partial
 from urllib.parse import urlencode, urlsplit
 
 __all__ = [
     "AsyncMailbox", "Closed", "Credentials", "InUse", "Invalid", "Mailbox", "MailboxError", "Message",
-    "Offline", "Refused", "Revoked", "Timing", "Unreachable", "Updating", "redeem",
+    "Offline", "Refused", "Revoked", "Timing", "Unreachable", "Unsupported", "Updating", "redeem",
 ]
 
 log = logging.getLogger("agent_mailbox_client")
@@ -84,6 +86,10 @@ class Updating(MailboxError):
 
 class Invalid(MailboxError):
     """HTTP 400, or a request this client refuses to send."""
+
+
+class Unsupported(MailboxError):
+    """The server does not currently support the requested mailbox feature."""
 
 
 class Refused(MailboxError):
@@ -302,6 +308,8 @@ def _error(status, result, route, secrets):
     if status >= 500 and status != 507:
         return Offline(f"the mailbox server failed (HTTP {status})", status=status, code=code)
     if status == 400:
+        if route in ("withdraw", "activity", "delivery") and code == "invalid" and message == "Unknown API path":
+            return Unsupported("the mailbox server does not recognize this feature", status=status, code=code)
         return Invalid(f"the mailbox server refused the request as invalid ({detail})", status=status, code=code)
     if 300 <= status < 400:
         return Refused(f"the mailbox server answered with a redirect (HTTP {status}); redirects are not followed",
@@ -406,6 +414,8 @@ class Message:
     sent_at: str
     text: str = dataclasses.field(repr=False)
     seen_before: bool = False
+    urgency: str = "normal"
+    re: str | None = None
 
     @classmethod
     def from_json(cls, item):
@@ -416,11 +426,22 @@ class Message:
         return cls(item["id"], item["from"], name if isinstance(name, str) else None,
                    tuple(a for a in item["to"] if isinstance(a, str)) if isinstance(item.get("to"), list) else (),
                    item.get("sent_at") if isinstance(item.get("sent_at"), str) else "",
-                   item["text"], item.get("seen_before") is True)
+                   item["text"], item.get("seen_before") is True,
+                   "urgent" if item.get("urgency") == "urgent" else "normal",
+                   item["re"] if _is_id(item.get("re")) else None)
 
     def to_json(self):
         return {"id": self.id, "from": self.sender, "from_name": self.sender_name, "to": list(self.to),
-                "sent_at": self.sent_at, "text": self.text, "seen_before": self.seen_before}
+                "sent_at": self.sent_at, "text": self.text, "seen_before": self.seen_before,
+                "urgency": self.urgency, "re": self.re}
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Withdrawal:
+    id: str
+
+
+_UNSET = object()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -572,6 +593,14 @@ class Mailbox:
         self._closed = False
         self._interrupted = False
         self._error = None
+        self._features_supported = False
+        self._withdrawals_supported = False
+        self._withdrawal_warning_at = float("-inf")
+        self._withdrawals = {}
+        self._activity_lock = threading.Lock()
+        self._activity = _UNSET
+        self._session = None
+        self._activity_rejoin = threading.Event()
 
     @property
     def address(self):
@@ -637,7 +666,7 @@ class Mailbox:
                 elif stop.wait(delay):
                     raise _Stopped
 
-    def send(self, to, text, client_id=None):
+    def send(self, to, text, client_id=None, *, urgency=None, re=None):
         """POST /api/send. Returns {id, recipients}. Retries Offline with the same client_id."""
         to = _recipients(to)
         _check_text(text)
@@ -646,12 +675,22 @@ class Mailbox:
             raise Invalid("client_id must be nonblank and at most 256 UTF-16 code units")
         self._check_open()
         entry = {"client_id": client_id, "to": to, "text": text}
+        if urgency is not None:
+            if urgency not in ("normal", "urgent"):
+                raise Invalid("urgency must be urgent or normal")
+            entry["urgency"] = urgency
+        if re is not None:
+            if not _is_id(re):
+                raise Invalid("Invalid message id")
+            entry["re"] = re
         if self._state:
             self._state.put(entry)
-        return self._send(entry)
+        return self._send(entry, fresh=True)
 
-    def _send(self, entry, stop=None):
+    def _send(self, entry, stop=None, *, fresh=False):
         def attempt():
+            if "urgency" in entry or "re" in entry:
+                self._require_features()
             result = self._call("POST", "send", body=entry)
             if not _is_id(result.get("id")) or not isinstance(result.get("recipients"), list):
                 raise Offline("could not read the mailbox server's answer to a send")
@@ -659,6 +698,10 @@ class Mailbox:
 
         try:
             result = self._retrying(attempt, stop)
+        except Unsupported:
+            if fresh and self._state:
+                self._state.drop(entry["client_id"])
+            raise
         except (Offline, Updating, Revoked, Closed) as error:
             error.client_id = entry["client_id"]
             raise
@@ -682,6 +725,7 @@ class Mailbox:
         if not self._state:
             return []
         results = []
+        unsupported = None
         for entry in self._state.pending():
             if stop is not None and stop.is_set():
                 raise _Stopped
@@ -689,16 +733,66 @@ class Mailbox:
                 results.append(self._send(entry, stop))
             except (Offline, Updating, Revoked, Closed):
                 raise
+            except Unsupported as error:
+                unsupported = error
+                log.warning("kept an outbox entry requiring mailbox features")
             except MailboxError as error:
                 if error.status in TRANSIENT:
                     log.warning("kept an outbox entry the server refused for now: %s", error.code)
                 else:
                     log.warning("dropped an outbox entry the server refused: %s", error.code)
+        if unsupported is not None and stop is None:
+            raise unsupported
         return results
 
     def list(self):
         """GET /api/list: {agents, unread}."""
         return self._call("GET", "list")
+
+    def _require_features(self, *, track=None):
+        self._check_open()
+        with self._lock:
+            if self._features_supported:
+                return
+        agents = self._call("GET", "list", track=track).get("agents")
+        if not isinstance(agents, list):
+            raise Offline("could not read the mailbox server's agent list")
+        if not any(isinstance(agent, dict) and "activity" in agent for agent in agents):
+            raise Unsupported("the mailbox server does not support the new mailbox features")
+        with self._lock:
+            self._features_supported = True
+
+    def _feature_call(self, method, route, *, track=None, **kwargs):
+        self._require_features(track=track)
+        try:
+            return self._call(method, route, track=track, **kwargs)
+        except Unsupported:
+            with self._lock:
+                self._features_supported = False
+            raise
+
+    def withdraw(self, id):
+        """Withdraw a message this address sent. Returns the server's recipient outcomes."""
+        return self._feature_call("POST", "withdraw", body={"id": id})
+
+    def delivery(self, id):
+        """Return the delivery state of a message this address sent."""
+        return self._feature_call("GET", "delivery", query={"id": id})
+
+    def set_activity(self, value):
+        """Set the receive session's activity, or pass None to clear it."""
+        if value not in ("idle", "working", "waiting", None):
+            raise Invalid("activity must be idle, working, waiting or null")
+        with self._activity_lock:
+            self._require_features()
+            with self._lock:
+                session, stop = self._session, self._stop
+            if session is not None:
+                result = self._feature_call("POST", "activity", body={"session": session, "activity": value})
+                if value is not None and result.get("activity") is None and not stop.is_set():
+                    self._activity_rejoin.set()
+                    self._request_drain()
+            self._activity = value
 
     def read(self, limit=100):
         """POST /api/read once: {messages: [Message], remaining}. Marks nothing read."""
@@ -755,11 +849,18 @@ class Mailbox:
         """The error that ended the receive loop (Revoked, InUse, ...), or None."""
         return self._error
 
+    @property
+    def withdrawals_supported(self):
+        """Whether the most recent opted-in answer carried withdrawal notices."""
+        return self._withdrawals_supported
+
     # Receive loop
 
-    def receive(self, handler, session, on_state=None):
+    def receive(self, handler, session, on_state=None, on_withdrawn=None):
         """Start the receive loop in a daemon thread. `handler(message)` runs on a second daemon
         thread, one message at a time, so a slow handler never stalls waits or lease renewal."""
+        if inspect.iscoroutinefunction(on_withdrawn):
+            raise TypeError("on_withdrawn must be a plain function")
         handoff = queue.SimpleQueue()
 
         def dispatch(stop):
@@ -767,27 +868,116 @@ class Mailbox:
                 message = handoff.get()
                 if message is None:
                     return
+                if isinstance(message, _Withdrawal):
+                    if not stop.is_set():
+                        self._apply_withdrawal(message, on_withdrawn)
+                    continue
                 if stop.is_set():  # queued but never handled: not handed on
                     self._not_handed([message])
                     continue
-                self._handing_on(message)
+                if not self._handing_on(message) and on_withdrawn is not None:
+                    continue
                 try:
                     handler(message)
                 except Exception as error:
                     log.error("handler failed on %s: %s", message.id, type(error).__name__)
 
-        stop = self._start(session, handoff.put, on_state, on_end=lambda: handoff.put(None))
+        stop = self._start(session, handoff.put, on_state, on_end=lambda: handoff.put(None),
+                           withdrawals=on_withdrawn is not None)
         threading.Thread(target=dispatch, args=(stop,), name="agent-mailbox-handler", daemon=True).start()
 
     def _handing_on(self, message):
         """Record `message` as handed on, just before the handler or consumer gets it."""
         with self._lock:
-            self._queued.discard(message.id)
+            if message.id not in self._queued:
+                return False
+            self._queued.remove(message.id)
             acked = message.id in self._acked
             if not acked:
                 self._delivered.add(message.id)
         if self._state and not acked:
             self._state.add([message.id])
+        return True
+
+    def _offer_withdrawals(self, result, deliver):
+        if "withdrawn" not in result:
+            self._withdrawals_supported = False
+            now = time.monotonic()
+            if now - self._withdrawal_warning_at >= 60:
+                self._withdrawal_warning_at = now
+                log.warning("opted-in mailbox answer missing withdrawn notices")
+            return
+        notices = result["withdrawn"]
+        if not isinstance(notices, list) or not all(
+                isinstance(item, dict) and _is_id(item.get("id")) for item in notices):
+            raise Offline("could not read withdrawal notices")
+        self._withdrawals_supported = True
+        offered = []
+        with self._lock:
+            # Suppress queued messages immediately. The FIFO dispatches the callbacks
+            # only after the messages already handed on have finished.
+            for item in notices:
+                mid = item["id"]
+                self._queued.discard(mid)
+                self._hidden.discard(mid)
+                if mid not in self._withdrawals:
+                    notice = self._withdrawals[mid] = _Withdrawal(mid)
+                    offered.append(notice)
+        if notices:
+            self._update_unreachable()
+        for notice in offered:
+            deliver(notice)
+
+    def _release_withdrawal(self, notice):
+        with self._lock:
+            if self._withdrawals.get(notice.id) is notice:
+                del self._withdrawals[notice.id]
+
+    @staticmethod
+    def _notify_withdrawal(notice, callback):
+        try:
+            result = callback(notice.id)
+            if inspect.isawaitable(result):
+                close = getattr(result, "close", None)
+                if callable(close):
+                    close()
+                log.error("on_withdrawn failed on %s: callback returned an awaitable", notice.id)
+                return False
+        except Exception as error:
+            log.error("on_withdrawn failed on %s: %s", notice.id, type(error).__name__)
+            return False
+        return True
+
+    def _confirm_withdrawal(self, notice):
+        mid = notice.id
+
+        def confirm():
+            result = self._call("POST", "mark_read", body={"withdrawn": [mid]})
+            if any(type(result.get(key)) is not int or result[key] < 0 for key in ("marked", "confirmed")):
+                raise Offline("could not read the server's withdrawal confirmation")
+
+        try:
+            self._retrying(confirm)
+            if mid in self.unacked():
+                try:
+                    self.ack(mid)
+                finally:
+                    # After confirmation the server owes no further notice. Clear local
+                    # state even if the plain ack (a server-side no-op) lost its answer.
+                    with self._lock:
+                        self._delivered.discard(mid)
+                    if self._state:
+                        self._state.remove([mid])
+        except (MailboxError, OSError) as error:
+            log.warning("could not finish withdrawal %s: %s", mid, type(error).__name__)
+        finally:
+            self._release_withdrawal(notice)
+
+    def _apply_withdrawal(self, notice, callback):
+        if self._notify_withdrawal(notice, callback):
+            self._confirm_withdrawal(notice)
+        else:
+            self._release_withdrawal(notice)
 
     def _not_handed(self, messages):
         """Forget messages the loop queued that never reached the handler or consumer, and ask
@@ -802,7 +992,7 @@ class Mailbox:
             self._state.remove(ids)
         self._request_drain()
 
-    def _start(self, session, deliver, on_state, on_end=None):
+    def _start(self, session, deliver, on_state, on_end=None, *, withdrawals=False):
         if not isinstance(session, str) or not SESSION_RE.fullmatch(session):
             raise Invalid("session is 1 to 128 characters from A-Z a-z 0-9 _ -")
         self._check_open()
@@ -815,7 +1005,10 @@ class Mailbox:
             self._error = None
             self._stop = threading.Event()  # one per run, so an old handler thread keeps its own
             self._wake.clear()
-            self._thread = threading.Thread(target=self._run, args=(session, deliver, on_state, on_end),
+            self._withdrawals.clear()
+            self._withdrawals_supported = False
+            self._activity_rejoin.clear()
+            self._thread = threading.Thread(target=self._run, args=(session, deliver, on_state, on_end, withdrawals),
                                             name="agent-mailbox-receive", daemon=True)
             stop = self._stop
             self._thread.start()  # inside the lock, so a concurrent call sees it alive
@@ -882,7 +1075,7 @@ class Mailbox:
             conn = self._conn
         _shutdown(conn)
 
-    def _run(self, session, deliver, on_state, on_end):
+    def _run(self, session, deliver, on_state, on_end, withdrawals):
         state, failures, cursor = None, 0, FIRST_ID
 
         def report(new):
@@ -899,15 +1092,30 @@ class Mailbox:
                         log.error("on_state failed: %s", type(error).__name__)
 
         joined = resent = False
+        lease_at = 0
         need_drain = True
         try:
             while not self._stop.is_set():
                 try:
+                    if self._activity is not _UNSET and (
+                            self._activity_rejoin.is_set() or time.monotonic() - lease_at >= 60):
+                        joined = False
                     if not joined:
                         body = {"session": session, "kind": self.kind}
                         if self.display_name is not None:
                             body["display_name"] = self.display_name
-                        self._call("POST", "join", body=body, track=self._track)
+                        with self._activity_lock:
+                            self._activity_rejoin.clear()
+                            lease_at = time.monotonic()
+                            self._call("POST", "join", body=body, track=self._track)
+                            with self._lock:
+                                self._session = session
+                            if self._activity is not _UNSET:
+                                try:
+                                    self._feature_call("POST", "activity", track=self._track,
+                                                       body={"session": session, "activity": self._activity})
+                                except Unsupported:
+                                    log.warning("could not restore mailbox activity on this server")
                         joined = True
                         if not failures:
                             report("ok")
@@ -920,20 +1128,24 @@ class Mailbox:
                         with self._lock:
                             self._interrupted = False
                         self._wake.clear()
-                        highest, _, _ = self._drain(deliver)
+                        highest, _, _ = self._drain(deliver, withdrawals)
                         cursor = max(cursor, highest)
                         need_drain = False
                         if not failures:  # after a failure only a completed wait says ok
                             report("ok")
-                    if self._wake.is_set():  # an ack asked for a drain since the last one
+                    if self._wake.is_set() or self._activity_rejoin.is_set():
                         continue
-                    pending = self._wait(session, cursor)
+                    if self._activity is not _UNSET and time.monotonic() - lease_at >= 60:
+                        continue
+                    started = time.monotonic()
+                    pending = self._wait(session, cursor, deliver, withdrawals)
+                    lease_at = started
                     # Only a wait that completes resets the backoff and reports ok. A drain can
                     # pass where a proxy cuts every long poll, so it must not reset either one.
                     report("ok")
                     failures = 0
                     if pending:
-                        highest, seen, complete = self._drain(deliver)
+                        highest, seen, complete = self._drain(deliver, withdrawals)
                         self._after_wait(pending, seen, complete)
                         cursor = max([cursor, highest] + pending)
                 except _Interrupted:
@@ -948,6 +1160,8 @@ class Mailbox:
                         interrupted, self._interrupted = self._interrupted, False
                     if interrupted and isinstance(error, Offline):
                         continue
+                    if self._activity is not _UNSET:
+                        joined = False
                     failures += 1
                     if isinstance(error, Updating):
                         report("updating")
@@ -967,19 +1181,25 @@ class Mailbox:
             self._error = error
             log.error("receive loop failed: %s", type(error).__name__)
         finally:
+            with self._lock:
+                self._session = None
             if on_end:
                 on_end()
 
-    def _wait(self, session, cursor):
+    def _wait(self, session, cursor, deliver, withdrawals):
         query = {"session": session, "after": cursor, "hold": _decimal(self.timing.hold)}
+        if withdrawals:
+            query["withdrawals"] = 1
         result = self._call("GET", "wait", query=query, read_timeout=self.timing.wait_timeout,
                             track=self._track_wait)
         pending = result.get("pending")
         if not isinstance(pending, list) or not all(isinstance(p, dict) and _is_id(p.get("id")) for p in pending):
             raise Offline("could not read the mailbox server's response")
+        if withdrawals:
+            self._offer_withdrawals(result, deliver)
         return sorted(p["id"] for p in pending)
 
-    def _drain(self, deliver):
+    def _drain(self, deliver, withdrawals):
         """Read until a batch holds nothing new and hand on each new message.
 
         Returns the highest id read, the ids read, and whether the last read left nothing unread."""
@@ -987,11 +1207,16 @@ class Mailbox:
         while not self._stop.is_set():
             with self._lock:
                 acks = self._acks
-            result = self._call("POST", "read", body={"limit": self.timing.read_batch}, track=self._track)
+            body = {"limit": self.timing.read_batch}
+            if withdrawals:
+                body["withdrawals"] = True
+            result = self._call("POST", "read", body=body, track=self._track)
             batch = result.get("messages")
             if not isinstance(batch, list) or not isinstance(result.get("remaining"), int):
                 raise Offline("could not read the mailbox server's response")
             messages = [Message.from_json(m) for m in batch]
+            if withdrawals:
+                self._offer_withdrawals(result, deliver)
             complete = result["remaining"] == 0
             new = []
             with self._lock:
@@ -999,7 +1224,7 @@ class Mailbox:
                     highest = max(highest, message.id)
                     seen.add(message.id)
                     if (message.id not in self._delivered and message.id not in self._queued
-                            and message.id not in self._acked):
+                            and message.id not in self._acked and message.id not in self._withdrawals):
                         self._queued.add(message.id)
                         new.append(message)
                 self._hidden -= seen
@@ -1172,8 +1397,17 @@ class AsyncMailbox:
         self.mailbox._check_open()  # not the executor's RuntimeError once close() shut it down
         return await asyncio.get_running_loop().run_in_executor(executor or self._executor, fn, *args)
 
-    async def send(self, to, text, client_id=None):
-        return await self._run(self.mailbox.send, to, text, client_id)
+    async def send(self, to, text, client_id=None, *, urgency=None, re=None):
+        return await self._run(partial(self.mailbox.send, to, text, client_id, urgency=urgency, re=re))
+
+    async def withdraw(self, id):
+        return await self._run(self.mailbox.withdraw, id)
+
+    async def delivery(self, id):
+        return await self._run(self.mailbox.delivery, id)
+
+    async def set_activity(self, value):
+        return await self._run(self.mailbox.set_activity, value)
 
     async def list(self):
         return await self._run(self.mailbox.list)
@@ -1194,19 +1428,25 @@ class AsyncMailbox:
     def unreachable(self):
         return self.mailbox.unreachable
 
+    @property
+    def withdrawals_supported(self):
+        return self.mailbox.withdrawals_supported
+
     async def _hand_on(self, item):
         """Store `item` as handed on, on the ack worker thread. If this task is cancelled meanwhile,
         forget it only once the store has run, so a late store cannot leave it behind."""
         future = self._acker.submit(self.mailbox._handing_on, item)
         try:
-            await asyncio.wrap_future(future)
+            return await asyncio.wrap_future(future)
         except BaseException:
             future.add_done_callback(lambda _: self.mailbox._not_handed([item]))
             raise
 
-    async def messages(self, session, on_state=None):
+    async def messages(self, session, on_state=None, on_withdrawn=None):
         """Yield messages from the receive loop. Ending the iteration early, by break or by
         cancelling the task, stops the receive thread. Revoked and InUse are raised here."""
+        if inspect.iscoroutinefunction(on_withdrawn):
+            raise TypeError("on_withdrawn must be a plain function")
         loop = asyncio.get_running_loop()
         inbox = asyncio.Queue()
         end = object()
@@ -1214,8 +1454,11 @@ class AsyncMailbox:
         finished = False
 
         def accept(item):
-            if finished and item is not end:
-                box._not_handed([item])
+            if finished:
+                if isinstance(item, Message):
+                    box._not_handed([item])
+                elif isinstance(item, _Withdrawal):
+                    box._release_withdrawal(item)
             else:
                 inbox.put_nowait(item)
 
@@ -1228,7 +1471,7 @@ class AsyncMailbox:
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(on_state, value)
 
-        box._start(session, put, state, on_end=lambda: put(end))
+        box._start(session, put, state, on_end=lambda: put(end), withdrawals=on_withdrawn is not None)
         try:
             while True:
                 item = await inbox.get()
@@ -1237,21 +1480,34 @@ class AsyncMailbox:
                         raise box.error
                     return
                 if box._closed:  # close() ran on this loop: end as the stopped receive loop would
-                    box._not_handed([item])
+                    if isinstance(item, Message):
+                        box._not_handed([item])
+                    else:
+                        box._release_withdrawal(item)
                     return
+                if isinstance(item, _Withdrawal):
+                    try:
+                        if box._notify_withdrawal(item, on_withdrawn):
+                            await self._run(box._confirm_withdrawal, item, executor=self._acker)
+                    finally:
+                        box._release_withdrawal(item)
+                    continue
                 if box._state:
-                    await self._hand_on(item)
+                    handed = await self._hand_on(item)
                 else:
-                    box._handing_on(item)
-                yield item
+                    handed = box._handing_on(item)
+                if handed or on_withdrawn is None:
+                    yield item
         finally:
             finished = True
             box.stop()
             left = []
             while not inbox.empty():
                 item = inbox.get_nowait()
-                if item is not end:
+                if isinstance(item, Message):
                     left.append(item)
+                elif isinstance(item, _Withdrawal):
+                    box._release_withdrawal(item)
             box._not_handed(left)
 
     async def close(self):
