@@ -124,8 +124,12 @@ still queued for delivery, then calls `callback(id)` on the handler thread after
 already handed on has finished. The callback may get an id it has never received. Use it to
 remove any copy you hold, including mail you already acked. After the callback returns
 successfully, the SDK confirms the notice and clears the id from `unacked()` and persistent
-state. A callback that raises leaves the notice owed for a later answer. `withdrawals_supported`
-reports whether the most recent opted-in answer carried the `withdrawn` field.
+state. A callback that raises leaves the notice owed for a later answer.
+`withdrawals_supported` reports whether the most recent opted-in answer carried the
+`withdrawn` field.
+
+In both receive forms, the callback must tolerate repeated calls for the same id. A notice
+can arrive again while confirmation is in flight, after a lost response, or after a restart.
 
 `box.set_activity("idle")`, `box.set_activity("working")` and `box.set_activity("waiting")`
 set the current session's activity. Pass `None` to clear it. You can set the value before
