@@ -784,9 +784,11 @@ class Mailbox:
             raise Invalid("activity must be idle, working, waiting or null")
         with self._activity_lock:
             self._require_features()
-            if self._session is not None:
-                result = self._feature_call("POST", "activity", body={"session": self._session, "activity": value})
-                if value is not None and result.get("activity") is None and not self._stop.is_set():
+            with self._lock:
+                session, stop = self._session, self._stop
+            if session is not None:
+                result = self._feature_call("POST", "activity", body={"session": session, "activity": value})
+                if value is not None and result.get("activity") is None and not stop.is_set():
                     self._activity_rejoin.set()
                     self._request_drain()
             self._activity = value
@@ -914,9 +916,12 @@ class Mailbox:
             for item in notices:
                 mid = item["id"]
                 self._queued.discard(mid)
+                self._hidden.discard(mid)
                 if mid not in self._withdrawals:
                     notice = self._withdrawals[mid] = _Withdrawal(mid)
                     offered.append(notice)
+        if notices:
+            self._update_unreachable()
         for notice in offered:
             deliver(notice)
 
@@ -954,7 +959,7 @@ class Mailbox:
                         self._delivered.discard(mid)
                     if self._state:
                         self._state.remove([mid])
-        except MailboxError as error:
+        except (MailboxError, OSError) as error:
             log.warning("could not finish withdrawal %s: %s", mid, type(error).__name__)
         finally:
             self._release_withdrawal(notice)
@@ -1094,7 +1099,8 @@ class Mailbox:
                             self._activity_rejoin.clear()
                             lease_at = time.monotonic()
                             self._call("POST", "join", body=body, track=self._track)
-                            self._session = session
+                            with self._lock:
+                                self._session = session
                             if self._activity is not _UNSET:
                                 try:
                                     self._feature_call("POST", "activity", track=self._track,
@@ -1166,7 +1172,7 @@ class Mailbox:
             self._error = error
             log.error("receive loop failed: %s", type(error).__name__)
         finally:
-            with self._activity_lock:
+            with self._lock:
                 self._session = None
             if on_end:
                 on_end()

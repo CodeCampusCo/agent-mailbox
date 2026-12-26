@@ -146,6 +146,84 @@ class Features(FakeCase):
         self.assertTrue(until(lambda: self.calls("activity") > calls))
         self.assertIsNone(self.fake.activities[key])
 
+    def test_stop_finishes_while_activity_request_is_in_flight(self):
+        box = self.box()
+        box.receive(lambda _: None, "features")
+        self.assertTrue(until(lambda: self.fake.active))
+        entered, release = threading.Event(), threading.Event()
+        feature_call = box._feature_call
+
+        def slow_activity(method, route, **kwargs):
+            if route == "activity":
+                entered.set()
+                release.wait(5)
+            return feature_call(method, route, **kwargs)
+
+        with patch.object(box, "_feature_call", side_effect=slow_activity):
+            setter = threading.Thread(target=box.set_activity, args=("working",))
+            setter.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                box.stop()
+                self.assertTrue(box.wait_stopped(1))
+                self.assertTrue(setter.is_alive())
+            finally:
+                release.set()
+                setter.join(5)
+
+    def test_wrong_method_on_known_feature_is_invalid(self):
+        box = self.box()
+        for route, verb, expected in (("withdraw", "GET", "POST"), ("activity", "GET", "POST"),
+                                      ("delivery", "POST", "GET")):
+            with self.subTest(route=route), self.assertRaisesRegex(amc.Invalid, f"Expected {expected}"):
+                box._call(verb, route)
+
+    def test_notice_removes_hidden_id_from_unreachable(self):
+        sender, receiver = self.box("lead@owner"), self.box(timing=replace(FAST, read_batch=1))
+        visible, hidden = [sender.send("robot", text)["id"] for text in ("Visible", "Hidden")]
+        receiver.read()
+        receiver.receive(lambda _: None, "features", on_withdrawn=lambda _: None)
+        self.assertTrue(until(lambda: receiver.unreachable == amc.Unreachable(1, hidden)))
+        self.assertEqual(receiver.unacked(), [visible])
+        sender.withdraw(hidden)
+        self.assertTrue(until(lambda: receiver.unreachable is None, 2))
+        self.assertIsNone(receiver.error)
+
+    def test_sync_withdrawal_state_write_failure_keeps_dispatching(self):
+        sender, receiver = self.box("lead@owner"), self.box(state_dir=self.tmp)
+        first = sender.send("robot", "First")["id"]
+        received = []
+        receiver.receive(lambda item: received.append(item.id), "features", on_withdrawn=lambda _: None)
+        self.assertTrue(until(lambda: received == [first]))
+        with (patch.object(receiver._state, "remove", side_effect=OSError("state write failed")),
+              self.assertLogs(amc.log, "WARNING") as caught):
+            sender.withdraw(first)
+            self.assertTrue(until(lambda: bool(caught.records), 2))
+        self.assertIn("OSError", caught.output[0])
+        self.assertTrue(until(lambda: first not in receiver._withdrawals))
+        last = sender.send("robot", "Last")["id"]
+        self.assertTrue(until(lambda: received == [first, last]))
+
+    def test_async_withdrawal_state_write_failure_keeps_dispatching(self):
+        async def run():
+            sender = self.box("lead@owner")
+            first = sender.send("robot", "First")["id"]
+            async with amc.AsyncMailbox(self.creds(), state_dir=self.tmp, timing=FAST) as receiver:
+                stream = receiver.messages("features", on_withdrawn=lambda _: None)
+                try:
+                    self.assertEqual((await asyncio.wait_for(anext(stream), 2)).id, first)
+                    sender.withdraw(first)
+                    last = sender.send("robot", "Last")["id"]
+                    with (patch.object(receiver.mailbox._state, "remove", side_effect=OSError("state write failed")),
+                          self.assertLogs(amc.log, "WARNING") as caught):
+                        self.assertEqual((await asyncio.wait_for(anext(stream), 2)).id, last)
+                    self.assertIn("OSError", caught.output[0])
+                    self.assertNotIn(first, receiver.mailbox._withdrawals)
+                finally:
+                    await stream.aclose()
+
+        asyncio.run(run())
+
     def test_missing_notices_warn_at_most_once_a_minute(self):
         box = self.box()
         self.fake.old_server = True

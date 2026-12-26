@@ -257,8 +257,10 @@ class FakeMailbox:
             shapes.update(withdraw=("POST", {"id"}), delivery=("GET", {"id"}),
                           activity=("POST", {"session", "activity"}))
         verb, required = shapes.get(route, ("", set()))
-        if method != verb or path != "/api/" + route or route in self.unknown_paths:
+        if not verb or path != "/api/" + route or route in self.unknown_paths:
             raise Fault(400, "invalid", "Unknown API path")
+        if method != verb:
+            raise Fault(400, "invalid", f"Expected {verb} for this API path")
         if self.updating:
             raise Fault(503, "updating", "The mailbox is updating. Try again in a few minutes.")
         address = self.active_address(token)
