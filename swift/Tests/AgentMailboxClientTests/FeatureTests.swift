@@ -187,6 +187,72 @@ final class FeatureTests: FakeCase {
         XCTAssertNil(state.recipients[0].ackedAt)
     }
 
+    func testFailedWithdrawalAckDrainsMailBehindWaitCursor() async throws {
+        try await assertWithdrawalDrainsMailBehindWaitCursor(queued: false)
+    }
+
+    func testQueuedWithdrawalDrainsMailBehindWaitCursor() async throws {
+        try await assertWithdrawalDrainsMailBehindWaitCursor(queued: true)
+    }
+
+    private func assertWithdrawalDrainsMailBehindWaitCursor(queued: Bool) async throws {
+        let lead = try await box("lead@owner")
+        var timing = fastTiming()
+        timing.sendAttempts = 1
+        let robot = try await box(timing: timing)
+        try fake.set("hold", 4)
+        try fake.set("fail_plain_ack", !queued)
+        var sent: [String] = []
+        for index in 0..<100 {
+            sent.append(try send("lead@owner", "robot", "mail \(index)"))
+        }
+        let hidden = try send("one@owner", "robot", "hidden")
+        try fake.markSeen()
+        let withdrawn = sent[queued ? 1 : 0]
+        let notices = Collected<String>()
+        let sequence = try robot.messages(session: "robot", onWithdrawn: { notices.append($0) })
+        var iterator = sequence.makeAsyncIterator()
+        let first = try await iterator.next()
+        XCTAssertEqual(first?.id, sent[0])
+
+        let parked = try await until {
+            guard robot.unreachable == Unreachable(count: 1, highestID: hidden),
+                  try fake.bodies("wait").last?["after"] as? String == hidden else { return false }
+            return try fake.waiters() == 1
+        }
+        XCTAssertTrue(parked)
+        XCTAssertEqual(robot.core.withLock { $0.queued.contains(withdrawn) }, queued)
+        let waits = try fake.calls("wait")
+        let result = try await lead.withdraw(id: withdrawn)
+        XCTAssertEqual(result.recipients.first?.outcome, .noticeOwed)
+        let parkedAfterWithdrawal = try await until {
+            guard try fake.calls("wait") > waits,
+                  try fake.bodies("wait").last?["after"] as? String == hidden else { return false }
+            return try fake.waiters() == 1
+        }
+        XCTAssertTrue(parkedAfterWithdrawal)
+
+        let consumer = Consumer(sequence)
+        consumers.append(consumer)
+        let confirmed = try await until {
+            guard try fake.calls("mark_read") == (queued ? 1 : 2) else { return false }
+            return !robot.unacked().contains(withdrawn)
+        }
+        XCTAssertTrue(confirmed)
+        let delivery = try await lead.delivery(id: withdrawn)
+        XCTAssertNotNil(delivery.recipients.first?.noticeConfirmedAt)
+        XCTAssertEqual(notices.all, [withdrawn])
+        let marks = try fake.bodies("mark_read")
+        XCTAssertEqual(marks.first?["withdrawn"] as? [String], [withdrawn])
+        XCTAssertEqual(marks.dropFirst().first?["ids"] as? [String], queued ? nil : [withdrawn])
+
+        let received = await until(2) { consumer.ids.contains(hidden) }
+        XCTAssertTrue(received, queued
+                      ? "mail behind the wait cursor stayed unread after confirming queued withdrawal"
+                      : "mail behind the wait cursor stayed unread after the failed plain ack")
+        XCTAssertFalse(consumer.ids.contains(withdrawn))
+    }
+
     func testThrowingWithdrawalCallbackLeavesNoticeOwed() async throws {
         let lead = try await box("lead@owner")
         let robot = try await box()

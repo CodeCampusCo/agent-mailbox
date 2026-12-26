@@ -18,18 +18,24 @@ from http.server import BaseHTTPRequestHandler
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests"))
 
-from fake_mailbox import FakeMailbox, LocalHTTPServer, STALL  # noqa: E402
+from fake_mailbox import FakeMailbox, Fault, LocalHTTPServer, STALL  # noqa: E402
 
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
             "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths", "stall_mark",
-            "future_values"}
+            "future_values", "fail_plain_ack"}
 
 
 class SwiftFakeMailbox(FakeMailbox):
     stall_mark = False
     future_values = False
+    fail_plain_ack = False
 
     def call(self, method, path, args, token):
+        if self.fail_plain_ack and method == "POST" and path == "/api/mark_read":
+            body = json.loads(args)
+            if "ids" in body and "withdrawn" not in body:
+                self.calls.append((method, path, body))
+                raise Fault(503, "unavailable")
         if self.stall_mark and method == "POST" and path == "/api/mark_read":
             # Record the request without applying it. Any later request proceeds normally.
             self.stall_mark = False

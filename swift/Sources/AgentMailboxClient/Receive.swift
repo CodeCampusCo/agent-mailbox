@@ -483,14 +483,16 @@ extension Mailbox {
             log(.warning, "could not confirm withdrawal \(id)")
             return
         }
-        if core.withLock({ $0.delivered.contains(id) }) {
-            do {
-                try await ack([id])
-            } catch {
-                log(.warning, "could not ack withdrawn message \(id)")
-            }
-            // The notice is already confirmed, so clear local state even if ack failed.
+        guard core.withLock({ $0.delivered.contains(id) }) else {
+            requestDrain()
+            return
+        }
+        do {
+            try await ack([id])
+        } catch {
+            log(.warning, "could not ack withdrawn message \(id)")
             _ = core.withLock { $0.delivered.remove(id) }
+            requestDrain()
         }
     }
 
