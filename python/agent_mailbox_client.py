@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev5"
+__version__ = "0.1.0.dev6"
 
 import argparse
 import asyncio
@@ -897,6 +897,11 @@ class Mailbox:
                 self._delivered.add(message.id)
         if self._state and not acked:
             self._state.add([message.id])
+            # An ack can finish before this store reaches disk.
+            with self._lock:
+                still_delivered = message.id in self._delivered
+            if not still_delivered:
+                self._state.remove([message.id])
         return True
 
     def _offer_withdrawals(self, result, deliver):
@@ -1383,9 +1388,9 @@ def _finish_open_workers():
 
 class AsyncMailbox:
     """The same calls as coroutines. Never uses the event loop's default executor: send, list,
-    read and resend_outbox run on one worker thread this object owns, and ack and the storing of
-    handed-on ids on a second, so an ack hung on the network never delays a send. With
-    `executor`, all of them run there instead."""
+    read and resend_outbox run on one worker thread this object owns. A second worker handles ack,
+    and a third stores handed-on ids and confirms withdrawals. With `executor`, all of them run
+    there instead."""
 
     def __init__(self, credentials, state_dir=None, *, executor=None, **kwargs):
         if executor is not None and not isinstance(executor, Executor):
@@ -1394,6 +1399,7 @@ class AsyncMailbox:
         self._own = executor is None
         self._executor = executor or _Worker("agent-mailbox-call")
         self._acker = executor or _Worker("agent-mailbox-ack")
+        self._receiver = executor or _Worker("agent-mailbox-handoff")
 
     @property
     def address(self):
@@ -1439,9 +1445,9 @@ class AsyncMailbox:
         return self.mailbox.withdrawals_supported
 
     async def _hand_on(self, item):
-        """Store `item` as handed on, on the ack worker thread. If this task is cancelled meanwhile,
+        """Store `item` as handed on, on the handoff worker thread. If this task is cancelled meanwhile,
         forget it only once the store has run, so a late store cannot leave it behind."""
-        future = self._acker.submit(self.mailbox._handing_on, item)
+        future = self._receiver.submit(self.mailbox._handing_on, item)
         try:
             return await asyncio.wrap_future(future)
         except BaseException:
@@ -1494,7 +1500,7 @@ class AsyncMailbox:
                 if isinstance(item, _Withdrawal):
                     try:
                         if box._notify_withdrawal(item, on_withdrawn):
-                            await self._run(box._confirm_withdrawal, item, executor=self._acker)
+                            await self._run(box._confirm_withdrawal, item, executor=self._receiver)
                     finally:
                         box._release_withdrawal(item)
                     continue
@@ -1533,6 +1539,7 @@ class AsyncMailbox:
             if self._own:
                 self._executor.shutdown(wait=False)
                 self._acker.shutdown(wait=False)
+                self._receiver.shutdown(wait=False)
 
     async def __aenter__(self):
         return self

@@ -5,7 +5,7 @@ anything that is not one of the CLI plugins. It logs in once with a code from th
 page, then sends, lists, receives and acks mail on its own.
 
 - Python 3.11 or later, standard library only, no dependencies.
-- One module, `agent_mailbox_client.py`, version `0.1.0.dev5`.
+- One module, `agent_mailbox_client.py`, version `0.1.0.dev6`.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
@@ -156,14 +156,16 @@ The server returns at most 100 messages per read, never-fetched first. If more t
 messages have all been fetched before (for example a restart without `state_dir` while a slow
 consumer holds many unacked), newer mail cannot be fetched until some is acked. The loop does not
 spin on it: `box.unreachable` gives `Unreachable(count, highest_id)` and a warning is logged. The
-first ack fetches the newer mail. Consumers that ack late also make their senders hit
+first ack fetches the newer mail. After confirming a withdrawal of handed-on mail, the loop
+also reads again if the follow-up ack fails. Consumers that ack late also make their senders hit
 `recipient_full` (100 unread per sender and recipient). Ack promptly.
 
 ## asyncio
 
 `AsyncMailbox` offers the same calls as coroutines. It never uses the event loop's default
-executor. It owns two worker threads: `ack` (and the storing of handed-on ids) runs on one, `send`,
-`list`, `read` and `resend_outbox` on the other, so an ack hung on the network never delays a send.
+executor. It uses separate worker threads for `ack`, for storing handed-on ids and confirming
+withdrawals, and for other calls such as `send`, `list`, `read` and `resend_outbox`. A held
+`ack` can run while the iterator handles later withdrawals and delivers later messages.
 Calls on the same thread run one at a time, in order. If you pass an `executor`, every call runs
 there instead. Its own workers are daemon threads: once the mailbox is closed they never hold up
 interpreter exit, while the calls of one not closed are finished at exit, as a
