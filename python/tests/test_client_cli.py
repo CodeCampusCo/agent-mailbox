@@ -4,8 +4,9 @@ import stat
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
-from support import PYTHON, FakeCase
+from support import PYTHON, FakeCase, amc
 
 MODULE = os.path.join(PYTHON, "agent_mailbox_client.py")
 
@@ -21,6 +22,27 @@ class Cli(FakeCase):
         result = run(["login", "--url", self.fake.url, "--credentials", path, "--kind", "robot", *extra],
                      stdin=code + "\n")
         return result, path, code
+
+    def test_malformed_redeem_token_preserves_credentials(self):
+        result, path, _ = self.login()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        original = Path(path).read_bytes()
+        for token in ("token\U0001f600", "token space", "token\x01", "to=ken", "="):
+            with self.subTest(token=token, interface="SDK"):
+                self.fake.redeem_token = token
+                with self.assertRaisesRegex(amc.Offline, "could not read the .* login response"):
+                    self.creds()
+            with self.subTest(token=token, interface="CLI"):
+                Path(path).write_bytes(original)
+                result, _, _ = self.login(path=path, extra=["--replace"])
+                self.assertEqual(
+                    (result.returncode, Path(path).read_bytes() == original),
+                    (5, True),
+                )
+                self.assertIn("could not read the mailbox server's login response", result.stderr)
+                self.assertEqual(result.stdout, "")
+        self.fake.redeem_token = "Az09-._~+/=="
+        self.assertEqual(self.creds().token, self.fake.redeem_token)
 
     def test_login_reads_the_code_from_stdin_without_a_terminal_and_writes_0600(self):
         result, path, code = self.login()

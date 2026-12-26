@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev6"
+__version__ = "0.1.0.dev7"
 
 import argparse
 import asyncio
@@ -262,12 +262,17 @@ class _Http:
                 if read_timeout is not None:
                     conn.sock.settimeout(read_timeout)
                 conn.request(method, path, body=data, headers=headers)
-                response = conn.getresponse()
-                status = response.status
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                if track:
+                    # http.client detaches the socket for a response that closes the connection.
+                    # Keep it available for shutdown while the response still owns it.
+                    conn.response_socket = conn.sock
+                with conn.getresponse() as response:
+                    status = response.status
+                    raw = response.read(MAX_RESPONSE_BYTES + 1)
             except (OSError, http.client.HTTPException, ValueError):
                 raise Offline("could not reach the mailbox server") from None
         finally:
+            conn.response_socket = None
             if track:
                 with contextlib.suppress(_Stopped):
                     track(None)
@@ -461,15 +466,54 @@ def redeem(url, code, kind, display_name=None, *, timeout=10):
     body = {"code": code.strip(), "kind": kind}
     if display_name is not None:
         body["display_name"] = display_name
-    http_ = _Http(url)
+    origin = server_origin(url)
+    if timeout is None:
+        timeout = 10
+    if type(timeout) not in (int, float) or not 0 < timeout <= sys.float_info.max:
+        raise Invalid("redeem timeout must be a finite number of seconds above 0")
+    deadline = time.monotonic() + timeout
+    lock = threading.Lock()
+    connection = None
+    stopped = False
+
+    def track(conn):
+        nonlocal connection
+        with lock:
+            if stopped:
+                raise _Stopped
+            connection = conn
+
+    def request():
+        return _Http(origin).call("POST", "redeem", body=body, timeout=min(timeout, threading.TIMEOUT_MAX),
+                                  secrets=(code.strip(),), track=track)
+
+    # A background worker lets the caller return even if DNS is still blocked.
+    worker = _Worker("agent-mailbox-redeem", finish_at_exit=False)
+    login_failed = "could not finish the login; if the code was used, ask the owner for a new code"
     try:
-        result = http_.call("POST", "redeem", body=body, timeout=timeout, secrets=(code.strip(),))
-    except Offline:
-        raise Offline("could not finish the login; if the code was used, ask the owner for a new code") from None
+        future = worker.submit(request)
+        while True:
+            remaining = max(0, deadline - time.monotonic())
+            try:
+                result = future.result(timeout=min(remaining, threading.TIMEOUT_MAX))
+                break
+            except TimeoutError:
+                if remaining <= threading.TIMEOUT_MAX:
+                    raise
+    except Offline as error:
+        raise Offline(login_failed, status=error.status, code=error.code) from None
+    except TimeoutError:
+        raise Offline(login_failed) from None
+    finally:
+        with lock:
+            stopped = True
+            _shutdown(connection)
+        worker.shutdown(wait=False, cancel_futures=True)
     token, address = result.get("token"), result.get("address")
-    if not isinstance(token, str) or not token or not isinstance(address, str) or "@" not in address:
+    if (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
+            or not isinstance(address, str) or "@" not in address):
         raise Offline("could not read the mailbox server's login response; ask the owner for a new code")
-    return Credentials(http_.url, address, token)
+    return Credentials(origin, address, token)
 
 
 # Local state
@@ -1307,7 +1351,7 @@ def _shutdown(conn):
     marked first, so its connect() stops at its next step if the socket was not yet there."""
     if isinstance(conn, _Connect):
         conn.stopped = True
-    sock = getattr(conn, "sock", None)
+    sock = getattr(conn, "sock", None) or getattr(conn, "response_socket", None)
     if sock is not None:
         with contextlib.suppress(OSError):
             socket.socket.shutdown(sock, socket.SHUT_RDWR)
@@ -1321,11 +1365,12 @@ class _Worker(Executor):
 
     ThreadPoolExecutor's threads are joined at interpreter exit, also after shutdown(wait=False),
     so a call hung on the network held exit for its timeouts and retries. This thread is a daemon:
-    once shut down it never holds exit. A worker not shut down is still waited for at exit, by
-    the atexit hook below, as ThreadPoolExecutor's would be."""
+    once shut down it never holds exit. By default the atexit hook below waits for open workers,
+    as ThreadPoolExecutor would."""
 
-    def __init__(self, name):
+    def __init__(self, name, *, finish_at_exit=True):
         self._name = name
+        self._finish_at_exit = finish_at_exit
         self._queue = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._thread = None
@@ -1340,7 +1385,8 @@ class _Worker(Executor):
             if self._thread is None:
                 self._thread = threading.Thread(target=self._work, name=self._name, daemon=True)
                 self._thread.start()
-                _open_workers.add(self)
+                if self._finish_at_exit:
+                    _open_workers.add(self)
         return future
 
     def _work(self):
