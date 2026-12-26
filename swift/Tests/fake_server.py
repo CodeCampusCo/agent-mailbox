@@ -13,23 +13,30 @@ import socket
 import sys
 import threading
 import time
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests"))
 
-from fake_mailbox import FakeMailbox, LocalHTTPServer, STALL  # noqa: E402
+from fake_mailbox import FakeMailbox, Fault, LocalHTTPServer, STALL  # noqa: E402
 
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
             "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths", "stall_mark",
-            "future_values"}
+            "future_values", "fail_plain_ack"}
 
 
 class SwiftFakeMailbox(FakeMailbox):
     stall_mark = False
     future_values = False
+    fail_plain_ack = False
 
     def call(self, method, path, args, token):
+        if self.fail_plain_ack and method == "POST" and path == "/api/mark_read":
+            body = json.loads(args)
+            if "ids" in body and "withdrawn" not in body:
+                self.calls.append((method, path, body))
+                raise Fault(503, "unavailable")
         if self.stall_mark and method == "POST" and path == "/api/mark_read":
             # Record the request without applying it. Any later request proceeds normally.
             self.stall_mark = False
@@ -51,7 +58,7 @@ class SwiftFakeMailbox(FakeMailbox):
 class Reply:
     """A server that answers every request with one fixed status, body and headers."""
 
-    def __init__(self, status, body, headers):
+    def __init__(self, status, body, headers, byte_interval=0):
         server = self
         self.requests = []
 
@@ -64,7 +71,13 @@ class Reply:
                     self.send_header(key, value)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                if byte_interval:
+                    with suppress(OSError):
+                        for byte in body:
+                            self.wfile.write(bytes([byte]))
+                            time.sleep(byte_interval)
+                else:
+                    self.wfile.write(body)
 
             do_GET = do_POST = handle_any
 
@@ -196,7 +209,8 @@ def main():
         if op == "user_agents":
             return sorted(set(a for a in fake.user_agents if a))
         if op == "reply":  # a server that answers everything with this status and body
-            server = Reply(args["status"], args.get("body", "").encode("utf-8"), args.get("headers", {}))
+            server = Reply(args["status"], args.get("body", "").encode("utf-8"), args.get("headers", {}),
+                           args.get("byte_interval", 0))
             replies[server.url] = server
             return server.url
         if op == "reply_requests":

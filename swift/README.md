@@ -11,6 +11,11 @@ acks mail on its own.
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md).
 The Python client in [python/](https://github.com/CodeCampusCo/agent-mailbox/tree/main/python) follows the same rules.
 
+## Changes in 0.2.1
+
+Confirming a withdrawal resumes reading mail behind the wait cursor even if the plain ack fails or is skipped.
+Redeem rejects malformed Bearer tokens in login responses and applies a deadline to the full request.
+
 ## Changes in 0.2.0
 
 The new `MailboxError.Kind.unsupported` case makes 0.2.0 source-breaking for code that
@@ -26,7 +31,7 @@ Add the repository by git URL. Its `Package.swift` is at the repository root; it
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.2.0"),
+    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.2.1"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [

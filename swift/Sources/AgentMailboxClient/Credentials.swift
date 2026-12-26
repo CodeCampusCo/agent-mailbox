@@ -71,6 +71,11 @@ public struct Credentials: Sendable, Equatable, CustomStringConvertible, CustomD
 /// Exchanges a single-use code from the server's web page for credentials: `POST /api/redeem`
 /// once. If the answer is lost the code may be spent: ask the owner for a new one.
 public func redeem(url: URL, code: String, kind: String, displayName: String? = nil) async throws -> Credentials {
+    try await redeem(url: url, code: code, kind: kind, displayName: displayName, timeout: 10)
+}
+
+func redeem(url: URL, code: String, kind: String, displayName: String? = nil,
+            timeout: Double) async throws -> Credentials {
     let origin = try serverOrigin(url)
     let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
     if code.isEmpty {
@@ -84,16 +89,30 @@ public func redeem(url: URL, code: String, kind: String, displayName: String? = 
         body["display_name"] = displayName
     }
     let transport = Transport(origin: origin)
-    defer { transport.close() }
+    let deadline = ContinuousClock.now + .seconds(timeout)
+    // Close this login's transport at the deadline even if response bytes keep arriving.
+    let expiration = Task {
+        try await Task.sleep(until: deadline, clock: .continuous)
+        transport.close()
+    }
+    defer {
+        expiration.cancel()
+        transport.close()
+    }
     let result: [String: Any]
     do {
         result = try await transport.call(Request(method: "POST", route: "redeem", body: try jsonBody(body),
-                                                  timeout: 10, secrets: [code]))
-    } catch let error as MailboxError where error.kind == .offline {
+                                                  timeout: timeout, secrets: [code]))
+        guard ContinuousClock.now < deadline else { throw MailboxError.offline }
+    } catch let error as MailboxError where error.kind == .offline || error.kind == .closed {
+        try Task.checkCancellation()
         throw MailboxError(.offline, "could not finish the login; if the code was used, ask the owner for a new code",
                            status: error.status, code: error.code)
     }
-    guard let token = result["token"] as? String, !token.isEmpty, let address = result["address"] as? String,
+    // Bearer token syntax requires ASCII token68 characters followed by optional padding.
+    guard let token = result["token"] as? String,
+          token.range(of: #"\A[A-Za-z0-9._~+/-]+=*\z"#, options: .regularExpression) != nil,
+          let address = result["address"] as? String,
           address.contains("@") else {
         throw MailboxError(.offline, "could not read the mailbox server's login response; ask the owner for a new code")
     }

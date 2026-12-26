@@ -104,6 +104,43 @@ final class LoginTests: FakeCase {
         XCTAssertTrue(lost?.message.contains("new code") == true)
     }
 
+    func testRedeemRejectsInvalidBearerTokensWithoutOverwritingCredentials() async throws {
+        let existing = try await creds()
+        let file = tmp.appendingPathComponent("robot.json")
+        for token in ["emoji😀", "line\nbreak", "has space", "has:colon", "a=b", "==="] {
+            try existing.save(to: file)
+            let original = try Data(contentsOf: file)
+            let reply = try JSONSerialization.data(withJSONObject: ["token": token, "address": existing.address])
+            let server = try fake.reply(200, String(decoding: reply, as: UTF8.self))
+            let error = await assertKind(.offline) {
+                let replacement = try await redeem(url: server, code: "code", kind: "robot")
+                try replacement.save(to: file)
+            }
+            XCTAssertTrue(error?.message.contains("could not read") == true)
+            XCTAssertTrue(try Data(contentsOf: file) == original, "malformed redeem reply overwrote credentials")
+        }
+
+        let valid = "Az09-._~+/=="
+        let reply = try JSONSerialization.data(withJSONObject: ["token": valid, "address": existing.address])
+        let server = try fake.reply(200, String(decoding: reply, as: UTF8.self))
+        let credentials = try await redeem(url: server, code: "code", kind: "robot")
+        XCTAssertEqual(credentials.token, valid)
+    }
+
+    func testRedeemTimesOutDuringTricklingResponse() async throws {
+        let server = try XCTUnwrap(fake.command("reply", [
+            "status": 200, "body": #"{"address":"robot@owner","token":"example"}"#, "byte_interval": 0.06,
+        ]) as? String)
+        let url = try XCTUnwrap(URL(string: server))
+        let started = ContinuousClock.now
+        _ = await assertKind(.offline) {
+            _ = try await redeem(url: url, code: "code", kind: "robot", timeout: 0.7)
+        }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(1.5), "redeem exceeded its overall deadline")
+        let requests = try fake.command("reply_requests", ["url": server]) as? [String]
+        XCTAssertEqual(requests, ["/api/redeem"])
+    }
+
     func testControlCharactersInCredentialsAreInvalid() throws {
         let url = fake.url.absoluteString
         let cases: [(String, String, String)] = [

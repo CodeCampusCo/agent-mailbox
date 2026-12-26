@@ -46,6 +46,6 @@ final class PublicNameTests: XCTestCase {
     }
 
     func testVersion() {
-        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.2.0")
+        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.2.1")
     }
 }

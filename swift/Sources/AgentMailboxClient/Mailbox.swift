@@ -93,7 +93,7 @@ enum LoopSignal: Error {
 /// a new process hands on again everything not acked, with `seenBefore` true.
 public final class Mailbox: Sendable {
     /// The client's version.
-    public static let version = "0.2.0"
+    public static let version = "0.2.1"
 
     public let credentials: Credentials
     public let kind: String
