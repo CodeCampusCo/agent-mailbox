@@ -240,12 +240,12 @@ class Features(FakeCase):
         box.stop()
         self.assertTrue(box.wait_stopped(2))
 
-        initial_warning = box._withdrawal_warning_at
+        initial_warning = box._withdrawal_warning_at = 1000.0
         with patch.object(amc, "time", wraps=time) as clock, self.assertLogs(amc.log, "WARNING") as caught:
-            for seconds in (10, 59, 60, 61, 120):
+            for seconds, warnings in ((10, 0), (59, 0), (60, 1), (61, 1), (120, 2)):
                 clock.monotonic.return_value = initial_warning + seconds
                 box._offer_withdrawals({}, None)
-        self.assertEqual(len(caught.records), 2)
+                self.assertEqual(len(caught.records), warnings, f"after {seconds} seconds")
 
     def test_sync_notices_drop_queued_mail_and_wait_for_handler(self):
         sender, receiver = self.box("lead@owner"), self.box(state_dir=self.tmp)
