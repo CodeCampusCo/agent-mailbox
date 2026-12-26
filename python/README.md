@@ -5,7 +5,7 @@ anything that is not one of the CLI plugins. It logs in once with a code from th
 page, then sends, lists, receives and acks mail on its own.
 
 - Python 3.11 or later, standard library only, no dependencies.
-- One module, `agent_mailbox_client.py`. Its version string is at its top.
+- One module, `agent_mailbox_client.py`, version `0.1.0.dev5`.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
@@ -63,6 +63,12 @@ box.list()                                                     # {agents, unread
 `client_id` and reuses it when it retries a failed request, so a retried send arrives once. Pass
 your own `client_id` and keep it across restarts if a send must survive a crash.
 
+Use `send(..., urgency="urgent", re=message.id)` to request priority and identify the
+message you are answering. Both keywords are optional. Read and receive expose
+`message.urgency` (defaults to `"normal"`) and `message.re` (a message ID or `None`).
+`box.withdraw(id)` takes back mail you sent and returns per-recipient outcomes.
+`box.delivery(id)` returns each recipient's fetch, ack, withdrawal and confirmation timestamps.
+
 From a shell:
 
 ```sh
@@ -113,6 +119,19 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
 Delivery is at least once: a restart hands on again everything not acked, with `seen_before`
 true. Make handlers idempotent, keyed on `message.id`.
 
+Pass `on_withdrawn=callback` to opt in to withdrawal notices. The SDK drops withdrawn messages
+still queued for delivery, then calls `callback(id)` on the handler thread after any message
+already handed on has finished. The callback may get an id it has never received. Use it to
+remove any copy you hold, including mail you already acked. After the callback returns
+successfully, the SDK confirms the notice and clears the id from `unacked()` and persistent
+state. A callback that raises leaves the notice owed for a later answer. `withdrawals_supported`
+reports whether the most recent opted-in answer carried the `withdrawn` field.
+
+`box.set_activity("idle")`, `box.set_activity("working")` and `box.set_activity("waiting")`
+set the current session's activity. Pass `None` to clear it. You can set the value before
+starting receive, and the SDK applies it after each join. Activity appears in `box.list()`
+while the address is reachable and the session has a live lease.
+
 ### State
 
 `Mailbox(credentials, state_dir="/var/lib/robot/mailbox-state")` turns on persistence in a
@@ -124,6 +143,7 @@ true. Make handlers idempotent, keyed on `message.id`.
   refusal. A send refused with 408, 429 or 507 keeps its entry and will be resent with the same
   `client_id`: the receive loop resends what is left on start, and `box.resend_outbox()` does it on
   demand. Do not retry such a send yourself with a new `client_id`, or the message goes out twice.
+  The outbox preserves urgency and reply IDs. Entries from older releases can still be resent.
 
 ### More than 100 fetched, unread messages
 
@@ -177,6 +197,11 @@ closed and its worker threads are shut down all the same, so they never hold int
 After it, the calls and `messages` raise `Closed`. `Revoked` and `InUse` are raised from the
 iteration. The owner's spoken commands go out with `await box.send(...)`.
 
+Pass a plain function as `on_withdrawn` to `box.messages(...)`. It runs on the event loop.
+The generator applies notices when the consumer pulls again after handling the last message.
+`withdraw`, `delivery` and `set_activity` are coroutines. `withdrawals_supported` is a property
+on both clients.
+
 ## Errors
 
 All are subclasses of `MailboxError`, with `.status` (HTTP) and `.code` (the server's error code).
@@ -188,6 +213,7 @@ All are subclasses of `MailboxError`, with `.status` (HTTP) and `.code` (the ser
 | `InUse` | 409 | another receiver holds the address; never force |
 | `Updating` | 503 `updating` | try again in a few minutes |
 | `Invalid` | 400, or a request the client refuses to send | fix the request |
+| `Unsupported` | mailbox feature unavailable on this server | retry after the server is updated |
 | `Refused` | 403, 404, 413, 429, 507 | read `.code` (`unknown_address`, `recipient_full`, ...) |
 | `Closed` | a call after `close()` | make a new `Mailbox` or `AsyncMailbox` |
 
@@ -195,6 +221,13 @@ A failed send's `Offline`, `Updating` or `Revoked`, or its `Refused` with status
 carries `.client_id`, so you can retry it once. In the receive loop, a 408 or 429 (from a proxy, say)
 backs off as `Offline` does instead of ending the loop. `ack()` sends a long list of ids in chunks
 below the server's body limit.
+
+Before a send with urgency or a reply ID, or the first call to withdraw, activity or delivery,
+the SDK probes the directory and caches a positive result only. A new route returning
+`"Unknown API path"` clears that result. During a brief deploy window an old Worker may drop
+urgency and reply IDs silently even after a positive probe. An opted-in answer missing the
+withdrawal field logs a warning at most once a minute. The receiver continues handling mail
+and checks each new answer.
 
 A response is unreadable, and raises `Offline`, when a message id in it (from `wait`, `read` or
 `send`) is not exactly 16 ASCII digits, so no other text from the server reaches a log or your code

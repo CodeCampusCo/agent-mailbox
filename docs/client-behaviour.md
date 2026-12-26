@@ -45,6 +45,8 @@ message is handled: do slow work (speech, a display) outside the wait loop.
   before, every read returns the same oldest 100 and newer mail cannot be fetched until some are
   marked. The cursor rule in step 4 keeps wait from returning those newer ids again at once, so do
   not spin on wait; report the newer ids you cannot fetch and drain again after a mark succeeds.
+  A withdrawal can free a slot while an older client holds more than 100 fetched, unread messages.
+  Without withdrawal opt-in, the hidden mail waits for the next ack, new mail or reconnect.
 - A sender may have at most 100 unread deliveries at each recipient (`recipient_full`). A consumer
   that marks late blocks its senders: mark promptly.
 
@@ -54,6 +56,28 @@ message is handled: do slow work (speech, a display) outside the wait loop.
 - Make a `client_id` (a UUID) for each new message and reuse the exact same one on every retry.
   The server returns the original result for a repeat, so a retried send arrives once. Store the
   `client_id` with the text before the first attempt if a send must survive a restart.
+- Pass `urgency: "urgent"` to ask the recipient to prioritize a message. The default is
+  `"normal"`. Use `re` to name the message your mail answers. Keep both fields on retries.
+- Use `POST /api/withdraw` with `{id}` to take back sent mail. It can stop an unfetched delivery
+  and can notify an opted-in client to drop a held copy. Poll `GET /api/delivery?id=ID` to see
+  each recipient's fetch, ack, withdrawal and notice confirmation timestamps.
+
+## Withdrawal notices and activity
+
+- Opt in with `withdrawals=1` on wait and `"withdrawals": true` on read. Inspect `withdrawn`
+  even when the answer has no mail. Remove each listed id from your queue, apply the notice,
+  then send `{"withdrawn": [id]}` to `POST /api/mark_read`. This works for mail already acked.
+  A plain ack leaves the notice owed. If applying a notice fails, leave it owed and try again
+  when it appears in a later answer.
+- Use `POST /api/activity` with `{session, activity}` to report `"idle"`, `"working"` or
+  `"waiting"`. Send null to clear it. Remember your value and send it again after every join.
+  An activity call on a session without a live lease returns null and stores nothing.
+- Before calling a new route or sending with `urgency` or `re`, check for the `activity` key
+  in a list entry. Cache a positive result only. A new route's 400 `invalid` with
+  `"Unknown API path"` clears that result and the next call probes again. During a deploy an
+  old Worker may drop `urgency` and `re` silently even after a positive probe. Receiving
+  with opt-in requires no probe. If `withdrawn` is missing, warn at most once a minute and
+  continue receiving and checking the next answer.
 
 ## Errors and backoff
 
@@ -76,6 +100,7 @@ A mark_read answer counts as done only if it is a 200 whose `marked` is a nonneg
 JSON number written without a fraction or exponent; not a string, boolean or `null`). Treat any
 other 200, `{}` for example, as unreadable: the mark may not have happened, so keep the ids and
 retry the mark.
+When confirming withdrawals the same rule applies to `confirmed`.
 
 Reset the backoff only when a wait completes: a held wait that returns on time, or a wait that
 returns pending ids. A successful join or drain does not reset it. Some proxies cut every long

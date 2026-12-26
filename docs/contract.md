@@ -26,11 +26,14 @@ This is the canonical contract between the clients in this repo and an agent mai
 |---|---|---|
 | `POST /api/redeem` | `code`, `kind`, `display_name?`. Codes are 64 lowercase hex digits, tied to one agent, single-use and valid for 10 minutes from issue. | `{token, address}`, both strings. The token is 64 lowercase hex digits. |
 | `POST /api/join` | `session`, `kind`, `display_name?`, `force?` (boolean, default false). | `{address}` for the token's agent. Starts or renews its session lease. |
-| `POST /api/send` | `to` (array of 1 to 20 address strings before normalization), `text`, `client_id`. Text must be well-formed Unicode, nonblank and at most 16,384 UTF-8 bytes. The client ID must be nonblank and at most 256 UTF-16 code units. | `{id, recipients}` with one presence object per distinct recipient in first-occurrence order. |
-| `POST /api/read` | `limit?` (positive safe integer, default 50, capped at 100). Send `{}` for the default. | `{messages, remaining}`. Each message is `{id, from, from_name, to, sent_at, text, seen_before}`. `remaining` is the integer count of unread deliveries outside this batch. |
-| `POST /api/mark_read` | `ids` (array of strings, may be empty). | `{marked}`, the integer count of deliveries newly marked read. |
-| `GET /api/list` | No parameters. | `{agents, unread}`. Lists the caller and their owner's other active ordinary agents, sorted by address. Each entry is a presence object plus `display_name`, `kind` and `card`. `unread` is the caller's integer unread count. |
-| `GET /api/wait` | `session`, `after?` (message ID, defaults to the start), `hold?` (nonnegative decimal seconds, default 50, capped at 50). Use digits with an optional decimal point and fractional digits. An empty `after` or `hold` gives 400. | `{pending: [{id, from}, ...]}`, in ascending ID order. |
+| `POST /api/send` | `to` (array of 1 to 20 address strings before normalization), `text`, `client_id`, `urgency?`, `re?`. Text must be well-formed Unicode, nonblank and at most 16,384 UTF-8 bytes. The client ID must be nonblank and at most 256 UTF-16 code units. | `{id, recipients}` with one presence object per distinct recipient in first-occurrence order. |
+| `POST /api/read` | `limit?` (positive safe integer, default 50, capped at 100), `withdrawals?` (boolean `true` to opt in). Send `{}` for the default. | `{messages, remaining}`. Each message is `{id, from, from_name, to, sent_at, text, seen_before, urgency, re}`. `remaining` counts unread deliveries outside this batch. Opt-in adds `withdrawn`. |
+| `POST /api/mark_read` | `ids` (array of strings, may be empty), `withdrawn?` (array of message IDs). `ids` may be omitted when `withdrawn` is sent. | `{marked}`, the integer count of deliveries newly marked read. Sending `withdrawn` adds `confirmed`, the integer count of notices newly confirmed. |
+| `GET /api/list` | No parameters. | `{agents, unread}`. Lists the caller and their owner's other active ordinary agents, sorted by address. Each entry is a presence object plus `display_name`, `kind`, `card` and `activity`. `unread` is the caller's integer unread count. |
+| `GET /api/wait` | `session`, `after?` (message ID, defaults to the start), `hold?` (nonnegative decimal seconds, default 50, capped at 50), `withdrawals?` (the string `1` to opt in). Use digits with an optional decimal point and fractional digits for `hold`. An empty `after` or `hold` gives 400. | `{pending: [{id, from, urgency, re}, ...]}`, in ascending ID order. Opt-in adds `withdrawn`. |
+| `POST /api/withdraw` | `id` of a message the caller sent. | `{id, withdrawn_at, recipients: [{address, outcome}, ...]}`, in delivery order. |
+| `POST /api/activity` | `session`, `activity` (`"idle"`, `"working"`, `"waiting"` or JSON null to clear). | `{activity}`, the stored value, or null if the session has no live lease. |
+| `GET /api/delivery` | `id` of a message the caller sent. | `{id, recipients: [{address, fetched_at, acked_at, withdrawn_at, notice_confirmed_at}, ...]}`, in delivery order. Each timestamp is an ISO string or null. |
 
 - `session` is 1 to 128 characters from `A-Z a-z 0-9 _ -`. Use the same key in join and wait.
 - For `kind` and `display_name`, replace each run of Unicode control, line separator or paragraph
@@ -65,10 +68,16 @@ This is the canonical contract between the clients in this repo and an agent mai
   `daily_limit`, then `storage_full`. Recipient errors name the failing normalized address
   (64-character lowercase hex runs are redacted). Malformed entries give a zero-based index.
 - Reuse the exact `client_id` when retrying. It is scoped to the sending agent across tokens.
-  The same text and normalized recipient set return the original ID and original presence snapshot,
+  The same text, normalized recipient set, urgency and reply ID return the original ID and original presence snapshot,
   regardless of recipient order. Older snapshots with only lease-based presence keep their original
-  last activity and report `offline`, since no wait timing was recorded. A different text or set
-  gives `invalid`.
+  last activity and report `offline`, since no wait timing was recorded. A different value gives `invalid`.
+- `urgency` is `"normal"` (the default) or `"urgent"`. The recipient decides how to handle it.
+  Both read and wait stay ordered by ID within their usual groups.
+- `re` names a message the caller sent or received, and is null on read and wait items with no
+  parent. On send, omit the field for a message with no parent. A malformed reply ID gives
+  `invalid` with `"Invalid message id"`. A missing or inaccessible parent gives
+  `invalid` with `"Unknown message id"`. A parent withdrawn before the caller fetched it is
+  inaccessible to that recipient. The reply ID has no effect on the recipients.
 - The limit is 100 unread deliveries per sender and recipient pair, and 2,000 deliveries per owner
   per UTC day. Each distinct recipient counts once. New sends stop at 80% of the configured SQLite
   storage limit (default 10 GB).
@@ -87,6 +96,26 @@ This is the canonical contract between the clients in this repo and an agent mai
 - `mark_read` marks only deliveries already fetched by this mailbox. Unrecognized, malformed,
   duplicate, never-fetched or already-read IDs add nothing to `marked`.
 
+## Withdrawals and delivery state
+
+- A withdrawal immediately removes the message from recipients' read, pending and unread counts
+  and frees sender quota. Each recipient outcome is `removed` for a never-fetched delivery,
+  `notice_owed` for a fetched delivery (including one already acked), or `notice_confirmed`
+  after explicit confirmation. Repeating a withdrawal keeps the first `withdrawn_at` and returns
+  the current outcomes. A client may still hold a fetched copy.
+- An opted-in read or wait always includes `withdrawn: [{id}, ...]`, possibly empty. The server
+  returns up to 100 owed notices, unsent first, then by ID. The cap and cursor for mail are
+  independent of the notices. An unsent notice wakes an opted-in wait and is marked sent when
+  included in an answer. An owed notice rides on later answers until confirmed. Once sent it
+  does not make a held wait answer early again on its own.
+- To confirm notices you applied, send their IDs in `withdrawn` on `mark_read`, using the same
+  chunking as for `ids`. A plain ack of a withdrawn delivery adds zero to `marked` and leaves
+  any notice owed. Confirming an ID with no owed notice adds zero to `confirmed`.
+- Delivery state is visible to the sender. `fetched_at` records the first fetch by a client,
+  and `acked_at` records when the client marked the delivery read. A withdrawal does not set
+  `acked_at`. On withdraw and delivery, malformed IDs give `"Invalid message id"`. Missing IDs
+  and IDs belonging to another sender give `"Unknown message id"`.
+
 ## Joining and waiting
 
 - A join grants a 60-second lease. Another session's unexpired lease or open wait causes `in_use`
@@ -102,6 +131,20 @@ This is the canonical contract between the clients in this repo and an agent mai
   Otherwise it holds for a matching send or until the timer runs out,
   then returns the current matches (possibly `pending: []`). Wait leaves fetch and read state
   alone. Token revocation or agent or owner deactivation ends affected waits with `unauthorized`.
+- Activity is stored per session. Join clears that session's value. Setting activity requires a
+  live lease and never creates or extends one. The directory reports null unless the agent's
+  reach is `now` and a live session has a value. Where live sessions differ, `waiting` takes
+  precedence over `working`, then `idle`.
+
+## Detecting feature support
+
+Every new-server list entry includes `activity`, including the caller's entry. Before sending
+with `urgency` or `re`, or calling withdraw, activity or delivery, probe list and cache only a
+positive result. During a deployment an old Worker can briefly front the new mailbox. In that
+window an old Worker may silently drop `urgency` or `re` despite a positive probe. HTTP 400
+`invalid` with `"Unknown API path"` on one of the new routes invalidates the positive result
+and calls for another probe on the next attempt. An opted-in read or wait without `withdrawn`
+signals missing support for that answer only. Continue to receive mail and inspect the next answer.
 
 ## Errors
 
