@@ -486,7 +486,7 @@ def redeem(url, code, kind, display_name=None, *, timeout=10):
                                   secrets=(code.strip(),), track=track)
 
     # A background worker lets the caller return even if DNS is still blocked.
-    worker = _Worker("agent-mailbox-redeem")
+    worker = _Worker("agent-mailbox-redeem", finish_at_exit=False)
     try:
         result = worker.submit(request).result(timeout=max(0, deadline - time.monotonic()))
         if time.monotonic() >= deadline:
@@ -930,6 +930,11 @@ class Mailbox:
                 self._delivered.add(message.id)
         if self._state and not acked:
             self._state.add([message.id])
+            # An ack can finish before this store reaches disk.
+            with self._lock:
+                still_delivered = message.id in self._delivered
+            if not still_delivered:
+                self._state.remove([message.id])
         return True
 
     def _offer_withdrawals(self, result, deliver):
@@ -983,6 +988,7 @@ class Mailbox:
 
     def _confirm_withdrawal(self, notice):
         mid = notice.id
+        needs_drain = False
 
         def confirm():
             result = self._call("POST", "mark_read", body={"withdrawn": [mid]})
@@ -991,9 +997,12 @@ class Mailbox:
 
         try:
             self._retrying(confirm)
+            # The withdrawal may have made mail behind the wait cursor readable.
+            needs_drain = True
             if mid in self.unacked():
                 try:
                     self.ack(mid)
+                    needs_drain = False  # the ordinary ack path already checks for blocked mail
                 finally:
                     # After confirmation the server owes no further notice. Clear local
                     # state even if the plain ack (a server-side no-op) lost its answer.
@@ -1005,6 +1014,8 @@ class Mailbox:
             log.warning("could not finish withdrawal %s: %s", mid, type(error).__name__)
         finally:
             self._release_withdrawal(notice)
+            if needs_drain:
+                self._request_drain()
 
     def _apply_withdrawal(self, notice, callback):
         if self._notify_withdrawal(notice, callback):
@@ -1343,11 +1354,12 @@ class _Worker(Executor):
 
     ThreadPoolExecutor's threads are joined at interpreter exit, also after shutdown(wait=False),
     so a call hung on the network held exit for its timeouts and retries. This thread is a daemon:
-    once shut down it never holds exit. A worker not shut down is still waited for at exit, by
-    the atexit hook below, as ThreadPoolExecutor's would be."""
+    once shut down it never holds exit. By default the atexit hook below waits for open workers,
+    as ThreadPoolExecutor would."""
 
-    def __init__(self, name):
+    def __init__(self, name, *, finish_at_exit=True):
         self._name = name
+        self._finish_at_exit = finish_at_exit
         self._queue = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._thread = None
@@ -1362,7 +1374,8 @@ class _Worker(Executor):
             if self._thread is None:
                 self._thread = threading.Thread(target=self._work, name=self._name, daemon=True)
                 self._thread.start()
-                _open_workers.add(self)
+                if self._finish_at_exit:
+                    _open_workers.add(self)
         return future
 
     def _work(self):
@@ -1410,9 +1423,9 @@ def _finish_open_workers():
 
 class AsyncMailbox:
     """The same calls as coroutines. Never uses the event loop's default executor: send, list,
-    read and resend_outbox run on one worker thread this object owns, and ack and the storing of
-    handed-on ids on a second, so an ack hung on the network never delays a send. With
-    `executor`, all of them run there instead."""
+    read and resend_outbox run on one worker thread this object owns. A second worker handles ack,
+    and a third stores handed-on ids and confirms withdrawals. With `executor`, all of them run
+    there instead."""
 
     def __init__(self, credentials, state_dir=None, *, executor=None, **kwargs):
         if executor is not None and not isinstance(executor, Executor):
@@ -1421,6 +1434,7 @@ class AsyncMailbox:
         self._own = executor is None
         self._executor = executor or _Worker("agent-mailbox-call")
         self._acker = executor or _Worker("agent-mailbox-ack")
+        self._receiver = executor or _Worker("agent-mailbox-handoff")
 
     @property
     def address(self):
@@ -1466,9 +1480,9 @@ class AsyncMailbox:
         return self.mailbox.withdrawals_supported
 
     async def _hand_on(self, item):
-        """Store `item` as handed on, on the ack worker thread. If this task is cancelled meanwhile,
+        """Store `item` as handed on, on the handoff worker thread. If this task is cancelled meanwhile,
         forget it only once the store has run, so a late store cannot leave it behind."""
-        future = self._acker.submit(self.mailbox._handing_on, item)
+        future = self._receiver.submit(self.mailbox._handing_on, item)
         try:
             return await asyncio.wrap_future(future)
         except BaseException:
@@ -1521,7 +1535,7 @@ class AsyncMailbox:
                 if isinstance(item, _Withdrawal):
                     try:
                         if box._notify_withdrawal(item, on_withdrawn):
-                            await self._run(box._confirm_withdrawal, item, executor=self._acker)
+                            await self._run(box._confirm_withdrawal, item, executor=self._receiver)
                     finally:
                         box._release_withdrawal(item)
                     continue
@@ -1560,6 +1574,7 @@ class AsyncMailbox:
             if self._own:
                 self._executor.shutdown(wait=False)
                 self._acker.shutdown(wait=False)
+                self._receiver.shutdown(wait=False)
 
     async def __aenter__(self):
         return self

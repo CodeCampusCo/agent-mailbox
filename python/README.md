@@ -159,17 +159,21 @@ The server returns at most 100 messages per read, never-fetched first. If more t
 messages have all been fetched before (for example a restart without `state_dir` while a slow
 consumer holds many unacked), newer mail cannot be fetched until some is acked. The loop does not
 spin on it: `box.unreachable` gives `Unreachable(count, highest_id)` and a warning is logged. The
-first ack fetches the newer mail. Consumers that ack late also make their senders hit
-`recipient_full` (100 unread per sender and recipient). Ack promptly.
+first ack fetches the newer mail. A confirmed withdrawal also triggers another read if the
+follow-up ack fails or is skipped because the message was never handed on. Consumers that ack
+late also make their senders hit `recipient_full` (100 unread per sender and recipient).
+Ack promptly.
 
 ## asyncio
 
 `AsyncMailbox` offers the same calls as coroutines. It never uses the event loop's default
-executor. It owns two worker threads: `ack` (and the storing of handed-on ids) runs on one, `send`,
-`list`, `read` and `resend_outbox` on the other, so an ack hung on the network never delays a send.
-Calls on the same thread run one at a time, in order. If you pass an `executor`, every call runs
-there instead. Its own workers are daemon threads: once the mailbox is closed they never hold up
-interpreter exit, while the calls of one not closed are finished at exit, as a
+executor. It uses separate worker threads for `ack`, for storing handed-on ids and confirming
+withdrawals, and for other calls such as `send`, `list`, `read` and `resend_outbox`. A held
+`ack` can run while the iterator handles later withdrawals and delivers later messages.
+Hand-offs queue behind withdrawal confirmations on their shared worker, so a stalled confirmation
+can still delay later mail. Calls on the same thread run one at a time, in order. If you pass an
+`executor`, every call runs there instead. Its own workers are daemon threads: once the mailbox
+is closed they never hold up interpreter exit, while the calls of one not closed are finished at exit, as a
 `ThreadPoolExecutor`'s would be. The receive thread
 hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
 

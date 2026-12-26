@@ -1,9 +1,16 @@
 import time
+from unittest.mock import Mock, patch
 
 from support import FakeCase, amc
 
 
 class Redeem(FakeCase):
+    def test_redeem_worker_is_not_joined_at_exit(self):
+        exit_workers = Mock(wraps=set())
+        with patch.object(amc, "_open_workers", exit_workers):
+            self.creds()
+        exit_workers.add.assert_not_called()
+
     def test_redeem_deadline_includes_trickled_response(self):
         self.fake.redeem_byte_interval = 0.03
         code = self.code("robot@owner")
