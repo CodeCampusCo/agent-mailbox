@@ -50,6 +50,7 @@ credentials.save("/var/lib/robot/mailbox.json")
 ```
 
 HTTPS is required except for `localhost` and `127.0.0.1`. Redirects are never followed.
+An invalid Bearer token in the login response raises `Offline` and leaves saved credentials intact.
 
 ## Send, list, read
 

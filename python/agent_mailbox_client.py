@@ -467,7 +467,8 @@ def redeem(url, code, kind, display_name=None, *, timeout=10):
     except Offline:
         raise Offline("could not finish the login; if the code was used, ask the owner for a new code") from None
     token, address = result.get("token"), result.get("address")
-    if not isinstance(token, str) or not token or not isinstance(address, str) or "@" not in address:
+    if (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
+            or not isinstance(address, str) or "@" not in address):
         raise Offline("could not read the mailbox server's login response; ask the owner for a new code")
     return Credentials(http_.url, address, token)
 

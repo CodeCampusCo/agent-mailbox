@@ -47,6 +47,7 @@ class FakeMailbox:
         self.last_held_wait, self.last_activity, self.token_sources = {}, {}, {}
         self.activities = {}
         self.old_server = False
+        self.redeem_token = None
         self.unknown_paths = set()
         self.drop_wait = 0
         self.cut_waits = False  # a proxy that cuts every wait while other requests pass
@@ -295,6 +296,8 @@ class FakeMailbox:
                 raise Fault(403, "refused")
             del self.codes[args["code"]]
             token = f"fixture-token-{len(self.tokens)}"
+            if self.redeem_token is not None:
+                token = self.redeem_token
             self.tokens[token] = address
             self.update_agent(address, args)
             return {"token": token, "address": address}
