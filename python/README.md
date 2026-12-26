@@ -52,7 +52,9 @@ credentials.save("/var/lib/robot/mailbox.json")
 HTTPS is required except for `localhost` and `127.0.0.1`. Redirects are never followed.
 An invalid Bearer token in the login response raises `Offline` and leaves saved credentials intact.
 Login has a 10 s overall deadline even if the server keeps sending response bytes. Python callers
-can set it with `redeem(..., timeout=seconds)`. A timeout raises `Offline`.
+can set it with `redeem(..., timeout=seconds)` using a finite number above zero.
+`timeout=None` uses the 10 s default. An invalid timeout raises `Invalid` before any request.
+A missed deadline raises `Offline`.
 
 ## Send, list, read
 

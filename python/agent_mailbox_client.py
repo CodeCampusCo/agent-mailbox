@@ -469,6 +469,8 @@ def redeem(url, code, kind, display_name=None, *, timeout=10):
     origin = server_origin(url)
     if timeout is None:
         timeout = 10
+    if type(timeout) not in (int, float) or not 0 < timeout <= sys.float_info.max:
+        raise Invalid("redeem timeout must be a finite number of seconds above 0")
     deadline = time.monotonic() + timeout
     lock = threading.Lock()
     connection = None
@@ -482,14 +484,22 @@ def redeem(url, code, kind, display_name=None, *, timeout=10):
             connection = conn
 
     def request():
-        return _Http(origin).call("POST", "redeem", body=body, timeout=timeout,
+        return _Http(origin).call("POST", "redeem", body=body, timeout=min(timeout, threading.TIMEOUT_MAX),
                                   secrets=(code.strip(),), track=track)
 
     # A background worker lets the caller return even if DNS is still blocked.
     worker = _Worker("agent-mailbox-redeem", finish_at_exit=False)
     login_failed = "could not finish the login; if the code was used, ask the owner for a new code"
     try:
-        result = worker.submit(request).result(timeout=max(0, deadline - time.monotonic()))
+        future = worker.submit(request)
+        while True:
+            remaining = max(0, deadline - time.monotonic())
+            try:
+                result = future.result(timeout=min(remaining, threading.TIMEOUT_MAX))
+                break
+            except TimeoutError:
+                if remaining <= threading.TIMEOUT_MAX:
+                    raise
         if time.monotonic() >= deadline:
             raise TimeoutError
     except Offline as error:

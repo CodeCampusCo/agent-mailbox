@@ -19,6 +19,19 @@ class Redeem(FakeCase):
                     amc.redeem(server.url, self.code("robot@owner"), "robot")
                 self.assertEqual((caught.exception.status, caught.exception.code), expected)
 
+    def test_redeem_validates_timeout_before_sending(self):
+        code = self.code("robot@owner")
+        for timeout in (0, -1, float("nan"), float("inf"), True, "10", 10**400):
+            with self.subTest(timeout=timeout):
+                with self.assertRaisesRegex(amc.Invalid, "timeout must be a finite number of seconds above 0"):
+                    amc.redeem(self.fake.url, code, "robot", timeout=timeout)
+                self.assertEqual(self.calls("redeem"), 0)
+                self.assertIn(code, self.fake.codes)
+        for timeout in (None, 1e12):
+            with self.subTest(timeout=timeout):
+                credentials = amc.redeem(self.fake.url, self.code("robot@owner"), "robot", timeout=timeout)
+                self.assertEqual(credentials.address, "robot@owner")
+
     def test_redeem_worker_is_not_joined_at_exit(self):
         exit_workers = Mock(wraps=set())
         with patch.object(amc, "_open_workers", exit_workers):
