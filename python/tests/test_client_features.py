@@ -10,6 +10,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from support import FAST, FakeCase, amc, until
+from fake_mailbox import Fault, STALL
 
 
 class Features(FakeCase):
@@ -418,3 +419,166 @@ class Features(FakeCase):
 
         first, queued, last = asyncio.run(run())
         self.assert_confirmations(first, queued, last)
+
+    def test_failed_withdrawal_ack_drains_mail_behind_wait_cursor(self):
+        sender = self.box("lead@owner")
+        receiver = self.box(timing=replace(FAST, read_batch=1))
+        first, later = [sender.send("robot", body)["id"] for body in ("First", "Later")]
+        self.assertEqual([item.id for item in receiver.read()["messages"]], [first, later])
+        received = []
+        self.fake.hold = 5
+
+        call = self.fake.call
+
+        def fail_plain_ack(method, path, args, token):
+            if path == "/api/mark_read" and json.loads(args).get("ids") == [first]:
+                raise Fault(503, "unavailable")
+            return call(method, path, args, token)
+
+        with patch.object(self.fake, "call", side_effect=fail_plain_ack):
+            receiver.receive(lambda item: received.append(item.id), "features", on_withdrawn=lambda _: None)
+            self.assertTrue(until(lambda: any(path == "/api/wait" and args.get("after") == later
+                                              for _, path, args in list(self.fake.calls))))
+            self.assertEqual(received, [first])
+            self.assertEqual(receiver.unreachable, amc.Unreachable(1, later))
+
+            sender.withdraw(first)
+            self.assertTrue(until(lambda: first not in receiver.unacked()))
+            self.assertTrue(sender.delivery(first)["recipients"][0]["notice_confirmed_at"])
+            self.assertTrue(until(lambda: received == [first, later], 2),
+                            "mail behind the wait cursor stayed unread after the failed plain ack")
+
+    def test_held_async_ack_allows_withdrawals_and_later_mail(self):
+        async def run():
+            sender = self.box("lead@owner")
+            held, withdrawn = [sender.send("robot", body)["id"] for body in ("Held", "Withdrawn")]
+            call = self.fake.call
+            notices = []
+
+            def hold_first_ack(method, path, args, token):
+                if (path == "/api/mark_read" and json.loads(args).get("ids") == [held]
+                        and not self.fake.stalled.is_set()):
+                    return STALL
+                return call(method, path, args, token)
+
+            async with amc.AsyncMailbox(self.creds(), state_dir=self.tmp, timing=FAST) as receiver:
+                stream = receiver.messages("features", on_withdrawn=notices.append)
+                ack = None
+                with patch.object(self.fake, "call", side_effect=hold_first_ack):
+                    try:
+                        self.assertEqual((await asyncio.wait_for(anext(stream), 2)).id, held)
+                        self.assertEqual((await asyncio.wait_for(anext(stream), 2)).id, withdrawn)
+                        ack = asyncio.create_task(receiver.ack(held))
+                        self.assertTrue(await asyncio.to_thread(self.fake.stalled.wait, 2))
+                        sender.withdraw(withdrawn)
+                        later = sender.send("robot", "Later")["id"]
+
+                        try:
+                            item = await asyncio.wait_for(anext(stream), 2)
+                        except asyncio.TimeoutError:
+                            self.fail("held ack blocked a later withdrawal and mail")
+                        self.assertEqual(item.id, later)
+                        self.assertEqual(notices, [withdrawn])
+                        self.assertTrue(sender.delivery(withdrawn)["recipients"][0]["notice_confirmed_at"])
+                        self.assertFalse(ack.done())
+                    finally:
+                        self.fake.stall_release.set()
+                        if ack is not None:
+                            await asyncio.gather(ack, return_exceptions=True)
+                        await stream.aclose()
+
+        asyncio.run(run())
+
+    def test_async_ack_during_handoff_does_not_leave_persisted_id(self):
+        async def run():
+            mid = self.send("lead@owner", "robot", "Ack during handoff")["id"]
+            credentials = self.creds()
+            storing, release = threading.Event(), threading.Event()
+            async with amc.AsyncMailbox(credentials, state_dir=self.tmp, timing=FAST) as receiver:
+                add = receiver.mailbox._state.add
+
+                def hold_store(ids):
+                    storing.set()
+                    release.wait(5)
+                    return add(ids)
+
+                stream = receiver.messages("features")
+                with patch.object(receiver.mailbox._state, "add", side_effect=hold_store):
+                    pull = asyncio.create_task(anext(stream))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(storing.wait, 2))
+                        self.assertEqual(await asyncio.wait_for(receiver.ack(mid), 2), 1)
+                    finally:
+                        release.set()
+                        await asyncio.gather(pull, return_exceptions=True)
+                        await stream.aclose()
+                self.assertEqual(pull.result().id, mid)
+                self.assertEqual(receiver.unacked(), [])
+            self.assertEqual(self.box(credentials=credentials, state_dir=self.tmp).unacked(), [])
+
+        asyncio.run(run())
+
+    def _queued_withdrawal_mail(self, receiver):
+        sender = self.box("lead@owner")
+        ids = [sender.send("robot", body)["id"] for body in ("First", "Queued", "Behind the cursor")]
+        self.assertEqual([item.id for item in receiver.read()["messages"]], ids)
+        self.fake.hold = 5
+        return sender, ids
+
+    def _withdraw_queued_mail(self, sender, receiver, queued, hidden):
+        self.assertTrue(until(lambda: receiver.unreachable == amc.Unreachable(1, hidden)))
+        sender.withdraw(queued)
+        self.assertTrue(until(lambda: queued in receiver._withdrawals))
+
+    def _assert_queued_withdrawal_confirmed(self, sender, queued, notices):
+        self.assertEqual(notices, [queued])
+        self.assertTrue(sender.delivery(queued)["recipients"][0]["notice_confirmed_at"])
+        self.assertEqual([body for _, path, body in self.fake.calls if path == "/api/mark_read"],
+                         [{"withdrawn": [queued]}])
+
+    def test_sync_queued_withdrawal_drains_mail_behind_wait_cursor(self):
+        receiver = self.box(timing=replace(FAST, read_batch=2))
+        sender, (first, queued, hidden) = self._queued_withdrawal_mail(receiver)
+        received, notices = [], []
+        release = threading.Event()
+
+        def handle(item):
+            received.append(item.id)
+            if item.id == first:
+                release.wait(5)
+
+        receiver.receive(handle, "features", on_withdrawn=notices.append)
+        try:
+            self.assertTrue(until(lambda: received == [first]))
+            self._withdraw_queued_mail(sender, receiver, queued, hidden)
+            self.assertEqual(received, [first])
+        finally:
+            release.set()
+
+        self.assertTrue(until(lambda: bool(notices) and queued not in receiver._withdrawals))
+        self._assert_queued_withdrawal_confirmed(sender, queued, notices)
+        self.assertTrue(until(lambda: received == [first, hidden], 2),
+                        "mail behind the wait cursor stayed unread after confirming queued withdrawal")
+        self.assertTrue(until(lambda: receiver.unreachable is None))
+
+    def test_async_queued_withdrawal_drains_mail_behind_wait_cursor(self):
+        async def run():
+            async with amc.AsyncMailbox(self.creds(), timing=replace(FAST, read_batch=2)) as receiver:
+                sender, (first, queued, hidden) = self._queued_withdrawal_mail(receiver.mailbox)
+                notices = []
+                stream = receiver.messages("features", on_withdrawn=notices.append)
+                try:
+                    self.assertEqual((await asyncio.wait_for(anext(stream), 2)).id, first)
+                    await asyncio.to_thread(self._withdraw_queued_mail, sender, receiver.mailbox, queued, hidden)
+                    try:
+                        item = await asyncio.wait_for(anext(stream), 2)
+                    except asyncio.TimeoutError:
+                        self._assert_queued_withdrawal_confirmed(sender, queued, notices)
+                        self.fail("mail behind the wait cursor stayed unread after confirming queued withdrawal")
+                    self.assertEqual(item.id, hidden)
+                    self._assert_queued_withdrawal_confirmed(sender, queued, notices)
+                    self.assertTrue(await asyncio.to_thread(until, lambda: receiver.unreachable is None))
+                finally:
+                    await stream.aclose()
+
+        asyncio.run(run())
