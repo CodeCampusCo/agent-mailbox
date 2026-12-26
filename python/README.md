@@ -51,6 +51,8 @@ credentials.save("/var/lib/robot/mailbox.json")
 
 HTTPS is required except for `localhost` and `127.0.0.1`. Redirects are never followed.
 An invalid Bearer token in the login response raises `Offline` and leaves saved credentials intact.
+Login has a 10 s overall deadline even if the server keeps sending response bytes. Python callers
+can set it with `redeem(..., timeout=seconds)`. A timeout raises `Offline`.
 
 ## Send, list, read
 
@@ -248,7 +250,7 @@ from 1 s doubling to 60 s with full jitter, `updating` backoff from 60 s doublin
 20% jitter, 2 s for `close()`, and 3 attempts per send or ack. Every time must be a finite number
 above 0, the read batch 1 to 100 and the attempts at least 1, or `Timing` raises `Invalid`.
 
-No call has a hard bound on its total time:
+Calls on `Mailbox` and `AsyncMailbox` can exceed their transport timeouts:
 
 - The 10 s (and the wait's 55 s) is a timeout per socket operation, not per request: it bounds the
   TCP connect, the TLS handshake and each send or receive on the socket. A server that answers

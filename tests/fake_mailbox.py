@@ -48,6 +48,7 @@ class FakeMailbox:
         self.activities = {}
         self.old_server = False
         self.redeem_token = None
+        self.redeem_byte_interval = 0
         self.unknown_paths = set()
         self.drop_wait = 0
         self.cut_waits = False  # a proxy that cuts every wait while other requests pass
@@ -112,7 +113,13 @@ class FakeMailbox:
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
-                    self.wfile.write(body)
+                    if path.path == "/api/redeem" and fake.redeem_byte_interval:
+                        for byte in body:
+                            self.wfile.write(bytes([byte]))
+                            if fake.stall_release.wait(fake.redeem_byte_interval):
+                                return
+                    else:
+                        self.wfile.write(body)
 
             do_GET = do_POST = handle_api
 

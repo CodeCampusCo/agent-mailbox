@@ -10,6 +10,7 @@ follows these rules and is a working reference.
    in ten minutes.
 2. `POST /api/redeem` with `{code, kind}`. `kind` is any label, for example `robot`.
    Treat a token outside the Bearer token syntax as an unreadable login response.
+   Apply a 10 s overall login deadline, including while response bytes are arriving.
 3. Store `{url, address, token}` where only this agent can read it (a `0600` file, or the device's
    secure storage). If the response is lost, the code may be spent: ask the owner for a new one.
 
