@@ -18,10 +18,22 @@ from http.server import BaseHTTPRequestHandler
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests"))
 
-from fake_mailbox import FakeMailbox, LocalHTTPServer  # noqa: E402
+from fake_mailbox import FakeMailbox, LocalHTTPServer, STALL  # noqa: E402
 
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
-            "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths"}
+            "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths", "stall_mark"}
+
+
+class SwiftFakeMailbox(FakeMailbox):
+    stall_mark = False
+
+    def call(self, method, path, args, token):
+        if self.stall_mark and method == "POST" and path == "/api/mark_read":
+            # Record the request without applying it. Any later request proceeds normally.
+            self.stall_mark = False
+            self.calls.append((method, path, json.loads(args)))
+            return STALL
+        return super().call(method, path, args, token)
 
 
 class Reply:
@@ -114,7 +126,7 @@ class Flood:
 
 
 def main():
-    fake = FakeMailbox()
+    fake = SwiftFakeMailbox()
     offset = [0.0]
     fake.now = lambda: time.time() + offset[0]
     codes = [0]

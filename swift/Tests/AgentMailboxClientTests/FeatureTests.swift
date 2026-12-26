@@ -65,6 +65,30 @@ final class FeatureTests: FakeCase {
         XCTAssertEqual(try fake.calls("list"), 6)
     }
 
+    func testOldServerReadWaitAndListDecodeWithFeatureDefaults() async throws {
+        try fake.set("old_server", true)
+        let robot = try await box()
+        let directory = try await robot.list()
+        let agent = try XCTUnwrap(directory.agents.first { $0.address == robot.address })
+        XCTAssertNil(agent.activity)
+
+        let consumer = try consume(robot)
+        let waiting = try await until { try fake.waiters() > 0 }
+        XCTAssertTrue(waiting)
+        let id = try send("lead@owner", "robot@owner", "old server")
+        let received = await until { consumer.ids == [id] }
+        XCTAssertTrue(received)
+        let delivered = try XCTUnwrap(consumer.messages.all.first)
+        XCTAssertEqual(delivered.urgency, .normal)
+        XCTAssertNil(delivered.re)
+
+        let read = try await robot.read()
+        let message = try XCTUnwrap(read.messages.first)
+        XCTAssertEqual(message.id, id)
+        XCTAssertEqual(message.urgency, .normal)
+        XCTAssertNil(message.re)
+    }
+
     func testFeatureSendRetryKeepsClientIDAndFields() async throws {
         let lead = try await box("lead@owner")
         let robot = try await box()
@@ -155,6 +179,74 @@ final class FeatureTests: FakeCase {
         XCTAssertTrue(confirmed)
         XCTAssertEqual(attempts.all, [sent, sent])
         XCTAssertEqual(consumer.ids, [sent])
+    }
+
+    func testCloseWhileWithdrawalCallbackRunsLeavesNoticeOwed() async throws {
+        try await assertStoppedWithdrawal(closing: true, duringConfirm: false)
+    }
+
+    func testCancelWhileWithdrawalCallbackRunsLeavesNoticeOwed() async throws {
+        try await assertStoppedWithdrawal(closing: false, duringConfirm: false)
+    }
+
+    func testCloseDuringWithdrawalConfirmationLeavesNoticeOwed() async throws {
+        try await assertStoppedWithdrawal(closing: true, duringConfirm: true)
+    }
+
+    func testCancelDuringWithdrawalConfirmationLeavesNoticeOwed() async throws {
+        try await assertStoppedWithdrawal(closing: false, duringConfirm: true)
+    }
+
+    private func assertStoppedWithdrawal(closing: Bool, duringConfirm: Bool) async throws {
+        let entered = Event()
+        let release = Event()
+        defer { release.set() }
+        if duringConfirm {
+            try fake.set("stall_mark", true)
+        }
+        let robot = try await box()
+        let lead = try await box("lead@owner")
+        let id = try await lead.send(to: ["robot"], text: "withdraw me").id
+        let sequence = try robot.messages(session: "robot", onWithdrawn: { _ in
+            if !duringConfirm {
+                entered.set()
+                _ = await release.wait(seconds: 10)
+            }
+        })
+        let consumer = Consumer(sequence)
+        consumers.append(consumer)
+        let received = await until { consumer.ids == [id] }
+        XCTAssertTrue(received)
+        _ = try await lead.withdraw(id: id)
+        if duringConfirm {
+            let stalled = try await until { try fake.command("stalled") as? Bool == true }
+            XCTAssertTrue(stalled)
+            let bodies = try fake.bodies("mark_read")
+            XCTAssertEqual(bodies.first?["withdrawn"] as? [String], [id])
+        } else {
+            let reached = await entered.wait(seconds: 5)
+            XCTAssertTrue(reached)
+        }
+        let marksBeforeStop = duringConfirm ? 1 : 0
+        XCTAssertEqual(try fake.calls("mark_read"), marksBeforeStop)
+
+        if closing {
+            robot.close()
+        } else {
+            consumer.task.cancel()
+        }
+        release.set()
+        let ended = await until { consumer.isFinished }
+        XCTAssertTrue(ended)
+        XCTAssertNil(consumer.error)
+        XCTAssertEqual(consumer.ids, [id])
+        XCTAssertEqual(try fake.calls("mark_read"), marksBeforeStop)
+        XCTAssertEqual(robot.unacked(), [id])
+
+        let probe = try await box(credentials: robot.credentials)
+        let reply = try await probe.call("POST", "read", body: ["withdrawals": true])
+        let notices = try XCTUnwrap(reply["withdrawn"] as? [[String: String]])
+        XCTAssertEqual(notices, [["id": id]])
     }
 
     func testWithdrawalRemovesAnUnreachableID() async throws {
