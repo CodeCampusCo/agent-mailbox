@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests")
 from fake_mailbox import FakeMailbox, LocalHTTPServer  # noqa: E402
 
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
-            "storage_full", "daily_limit", "send_responses"}
+            "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths"}
 
 
 class Reply:
@@ -161,6 +161,9 @@ def main():
             return sum(1 for _, path, body in fake.calls if path == "/api/join" and body.get("force"))
         if op == "waiters":
             return sum(fake.waiters.values())
+        if op == "expire_session":
+            fake.leases.pop((args["address"], args["session"]), None)
+            return None
         if op == "advance":
             offset[0] += args["seconds"]
             return None

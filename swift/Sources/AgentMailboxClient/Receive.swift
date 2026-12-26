@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -43,10 +44,42 @@ final class Receiver: Sendable {
 
     func next() async throws -> Message? {
         try await withTaskCancellationHandler {
-            try await run.inbox.next()
+            while let item = try await run.inbox.next() {
+                switch item {
+                case .message(let message):
+                    return message
+                case .withdrawn(let id):
+                    await applyWithdrawal(id)
+                }
+            }
+            return nil
         } onCancel: {
             mailbox.stop(run)
         }
+    }
+
+    private func applyWithdrawal(_ id: String) async {
+        defer { run.inbox.releaseWithdrawal(id) }
+        guard !mailbox.isStopped(run), let callback = run.onWithdrawn else { return }
+        do {
+            try await callback(id)
+        } catch {
+            mailbox.log(.error, "onWithdrawn failed for \(id)")
+            return
+        }
+        if !mailbox.isStopped(run) && !Task.isCancelled {
+            await mailbox.confirmWithdrawal(id, run: run)
+        }
+    }
+}
+
+enum InboxItem: Sendable {
+    case message(Message)
+    case withdrawn(String)
+
+    var message: Message? {
+        if case .message(let message) = self { return message }
+        return nil
     }
 }
 
@@ -54,8 +87,9 @@ final class Receiver: Sendable {
 /// `next()` returns it. Lock order: the inbox lock, then the Mailbox's core lock, never the reverse.
 final class Inbox: @unchecked Sendable {
     private let lock = NSLock()
-    private var buffer: [Message] = []
-    private var waiter: CheckedContinuation<Message?, Error>?
+    private var buffer: [InboxItem] = []
+    private var withdrawals: Set<String> = []
+    private var waiter: CheckedContinuation<InboxItem?, Error>?
     private var ended = false  // the loop ended: what is queued is still handed on, then `failure`
     private var cancelled = false  // the consumer stopped or close() ran: nothing more is handed on
     private var failure: MailboxError?
@@ -77,7 +111,7 @@ final class Inbox: @unchecked Sendable {
             // Under the inbox lock, so cancel() cannot pass between the check and the hand-on.
             if mailbox.handingOn(message) {
                 lock.unlock()
-                waiter.resume(returning: message)
+                waiter.resume(returning: .message(message))
                 return
             }
             let left = cancelLocked()  // close() ran and has not reached cancel() yet: end as it will
@@ -86,14 +120,15 @@ final class Inbox: @unchecked Sendable {
             waiter.resume(returning: nil)
             return
         }
-        buffer.append(message)
+        buffer.append(.message(message))
         lock.unlock()
     }
 
     /// Marks the inbox cancelled and returns what was queued. Call with the lock held.
     private func cancelLocked() -> [Message] {
         cancelled = true
-        let left = buffer
+        let left = buffer.compactMap(\.message)
+        withdrawals.removeAll()
         buffer = []
         failure = nil
         return left
@@ -145,16 +180,46 @@ final class Inbox: @unchecked Sendable {
         waiter?.resume(returning: nil)
     }
 
-    func next() async throws -> Message? {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Message?, Error>) in
+    func offerWithdrawals(_ ids: [String]) {
+        lock.lock()
+        guard !cancelled && !ended else {
+            lock.unlock()
+            return
+        }
+        let idsSet = Set(ids)
+        buffer.removeAll { $0.message.map { idsSet.contains($0.id) } ?? false }
+        mailbox.core.withLock { c in
+            c.queued.subtract(idsSet)
+            c.hidden.subtract(idsSet)
+        }
+        for id in ids where withdrawals.insert(id).inserted {
+            buffer.append(.withdrawn(id))
+        }
+        let waiter = buffer.isEmpty ? nil : self.waiter
+        let item = waiter.map { _ in buffer.removeFirst() }
+        if waiter != nil {
+            self.waiter = nil
+        }
+        lock.unlock()
+        waiter?.resume(returning: item)
+    }
+
+    func releaseWithdrawal(_ id: String) {
+        lock.lock()
+        withdrawals.remove(id)
+        lock.unlock()
+    }
+
+    func next() async throws -> InboxItem? {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<InboxItem?, Error>) in
             lock.lock()
             if !cancelled && !buffer.isEmpty {
-                let message = buffer[0]
+                let item = buffer[0]
                 // Under the inbox lock, so cancel() cannot pass between the check and the hand-on.
-                if mailbox.handingOn(message) {
+                if item.message.map(mailbox.handingOn) ?? true {
                     buffer.removeFirst()
                     lock.unlock()
-                    continuation.resume(returning: message)
+                    continuation.resume(returning: item)
                     return
                 }
                 let left = cancelLocked()  // close() ran and has not reached cancel() yet
@@ -194,6 +259,13 @@ extension Mailbox {
     /// with each change to ok, offline or updating. One loop per Mailbox at a time.
     public func messages(session: String,
                          onState: (@Sendable (ConnectionState) -> Void)? = nil) throws -> Messages {
+        try messages(session: session, onState: onState, onWithdrawn: nil)
+    }
+
+    /// Opts in to withdrawal notices when a callback is supplied. The callback runs during
+    /// iteration, after the consumer asks for another message. Throw to leave a notice owed.
+    public func messages(session: String, onState: (@Sendable (ConnectionState) -> Void)? = nil,
+                         onWithdrawn: (@Sendable (String) async throws -> Void)?) throws -> Messages {
         let scalars = session.unicodeScalars
         let allowed = (1...128).contains(scalars.count) && scalars.allSatisfy {
             ("A"..."Z").contains($0) || ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "-"
@@ -209,12 +281,13 @@ extension Mailbox {
                 throw MailboxError(.invalid, "this Mailbox already has a receive loop")
             }
             c.runs += 1
-            let run = Run(id: c.runs, inbox: Inbox(mailbox: self))
+            let run = Run(id: c.runs, inbox: Inbox(mailbox: self), session: session, onWithdrawn: onWithdrawn)
+            c.withdrawalsSupported = false
             c.current = RunState(run: run)
             return run
         }
         Task.detached { [self] in
-            await self.receive(run, session: session, onState: onState)
+            await self.receive(run, onState: onState)
         }
         return Messages(receiver: Receiver(mailbox: self, run: run))
     }
@@ -249,6 +322,7 @@ extension Mailbox {
             c.queued.remove(message.id)
             if !c.acked.contains(message.id) {
                 c.delivered.insert(message.id)
+                persistDelivered(c)
             }
             return true
         }
@@ -315,7 +389,119 @@ extension Mailbox {
         core.withLock { c in c.current?.run === run && c.current?.wake == true }
     }
 
-    func receive(_ run: Run, session: String, onState: (@Sendable (ConnectionState) -> Void)?) async {
+    private func needsActivityRejoin(_ run: Run, leaseAt: Double) -> Bool {
+        let expired = hooks.continuousNow() - leaseAt >= 60
+        return core.withLock { c in
+            c.current?.run === run && c.activity != nil && (c.current?.rejoin == true || expired)
+        }
+    }
+
+    private func join(_ run: Run) async throws {
+        await activityGate.acquire()
+        do {
+            let track = tracker(run, interruptible: false)
+            core.withLock { c in
+                if c.current?.run === run {
+                    c.current?.rejoin = false
+                    c.current?.joined = false
+                }
+            }
+            var body: [String: Any] = ["session": run.session, "kind": kind]
+            if let displayName {
+                body["display_name"] = displayName
+            }
+            _ = try await call("POST", "join", body: body, track: track)
+            if let activity = core.withLock({ $0.activity }) {
+                do {
+                    try await postActivity(activity, session: run.session, track: track)
+                } catch let error as MailboxError where error.kind == .unsupported {
+                    log(.warning, "could not restore mailbox activity on this server")
+                }
+            }
+            core.withLock { c in
+                if c.current?.run === run {
+                    c.current?.joined = true
+                }
+            }
+        } catch {
+            await activityGate.release()
+            throw error
+        }
+        await activityGate.release()
+    }
+
+    private func offerWithdrawals(_ answer: [String: Any], run: Run) throws -> Set<String> {
+        guard run.onWithdrawn != nil, !isStopped(run) else { return [] }
+        guard let value = answer["withdrawn"] else {
+            let now = hooks.continuousNow()
+            let shouldWarn = core.withLock { c in
+                guard c.current?.run === run else { return false }
+                c.withdrawalsSupported = false
+                guard now - c.withdrawalWarningAt >= 60 else { return false }
+                c.withdrawalWarningAt = now
+                return true
+            }
+            if shouldWarn {
+                log(.warning, "opted-in mailbox answer missing withdrawn notices")
+            }
+            return []
+        }
+        guard let notices = value as? [[String: Any]] else {
+            throw MailboxError.unreadable
+        }
+        let ids = try notices.map { notice in
+            guard let id = notice["id"] as? String, isMessageID(id) else {
+                throw MailboxError.unreadable
+            }
+            return id
+        }
+        core.withLock { c in
+            if c.current?.run === run {
+                c.withdrawalsSupported = true
+            }
+        }
+        if !ids.isEmpty {
+            run.inbox.offerWithdrawals(ids)
+            updateUnreachable()
+        }
+        return Set(ids)
+    }
+
+    func confirmWithdrawal(_ id: String, run: Run) async {
+        do {
+            try await retrying {
+                if isStopped(run) { throw LoopSignal.stopped }
+                let answer = try await call("POST", "mark_read", body: ["withdrawn": [id]])
+                guard ["marked", "confirmed"].allSatisfy({ key in
+                    guard let number = answer[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                          let count = jsonInt(number) else { return false }
+                    return count >= 0
+                }) else {
+                    throw MailboxError.unreadable
+                }
+            }
+        } catch {
+            log(.warning, "could not confirm withdrawal \(id)")
+            return
+        }
+        if core.withLock({ $0.delivered.contains(id) }) {
+            do {
+                try await ack([id])
+            } catch {
+                log(.warning, "could not ack withdrawn message \(id)")
+            }
+            // The notice is already confirmed, so clear local state even if ack failed.
+            let saved = core.withLock { c in
+                c.delivered.remove(id)
+                return persistDelivered(c)
+            }
+            if !saved {
+                log(.warning, "could not save mailbox state after confirming withdrawal \(id)")
+            }
+        }
+    }
+
+    func receive(_ run: Run, onState: (@Sendable (ConnectionState) -> Void)?) async {
         let watcher = Task.detached { [weak self, timing, hooks] in
             var continuous = hooks.continuousNow()
             var suspending = hooks.suspendingNow()
@@ -339,6 +525,8 @@ extension Mailbox {
         var degraded = false  // a failure was reported and no wait has completed since
         var cursor = firstID
         var joined = false
+        var resent = false
+        var leaseAt = 0.0
         var needDrain = true
 
         func report(_ new: ConnectionState) throws {
@@ -356,16 +544,20 @@ extension Mailbox {
         do {
             while !isStopped(run) {
                 do {
+                    if needsActivityRejoin(run, leaseAt: leaseAt) {
+                        joined = false
+                    }
                     if !joined {
-                        var body: [String: Any] = ["session": session, "kind": kind]
-                        if let displayName {
-                            body["display_name"] = displayName
-                        }
-                        _ = try await call("POST", "join", body: body, track: tracker(run, interruptible: false))
+                        leaseAt = hooks.continuousNow()
+                        try await join(run)
                         joined = true
                         if !degraded {
                             try report(.ok)
                         }
+                    }
+                    if !resent {
+                        _ = try await resendOutbox(run: run)
+                        resent = true
                     }
                     if needDrain || takeWake(run) {
                         core.withLock { c in
@@ -381,10 +573,12 @@ extension Mailbox {
                             try report(.ok)
                         }
                     }
-                    if takeWake(run) {  // a drain was asked for since the last one
+                    if takeWake(run) || needsActivityRejoin(run, leaseAt: leaseAt) {
                         continue
                     }
-                    let pending = try await wait(run, session: session, cursor: cursor)
+                    let started = hooks.continuousNow()
+                    let pending = try await wait(run, cursor: cursor)
+                    leaseAt = started
                     // Only a wait that completes resets the backoff and reports ok. A drain can
                     // pass where a proxy cuts every long poll, so it must not reset either one.
                     try report(.ok)
@@ -413,7 +607,13 @@ extension Mailbox {
                         }
                         return interrupted
                     }
-                    if takeRetry(run) {
+                    let retry = takeRetry(run)
+                    if retry || !interrupted || error.kind != .offline {
+                        if core.withLock({ $0.activity != nil }) {
+                            joined = false
+                        }
+                    }
+                    if retry {
                         failures = 0
                         continue
                     }
@@ -461,9 +661,12 @@ extension Mailbox {
         run.inbox.end(failure)
     }
 
-    func wait(_ run: Run, session: String, cursor: String) async throws -> [String] {
-        let query = [URLQueryItem(name: "session", value: session), URLQueryItem(name: "after", value: cursor),
+    func wait(_ run: Run, cursor: String) async throws -> [String] {
+        var query = [URLQueryItem(name: "session", value: run.session), URLQueryItem(name: "after", value: cursor),
                      URLQueryItem(name: "hold", value: timing.holdText)]
+        if run.onWithdrawn != nil {
+            query.append(URLQueryItem(name: "withdrawals", value: "1"))
+        }
         let answer = try await call("GET", "wait", query: query, timeout: timing.waitTimeout,
                                     track: tracker(run, interruptible: true))
         guard let pending = answer["pending"] as? [Any] else {
@@ -476,7 +679,8 @@ extension Mailbox {
             }
             ids.append(id)
         }
-        return ids.sorted()
+        let withdrawn = try offerWithdrawals(answer, run: run)
+        return ids.filter { !withdrawn.contains($0) }.sorted()
     }
 
     /// Reads until a batch holds nothing new and hands on each new message. Returns the highest
@@ -487,13 +691,19 @@ extension Mailbox {
         var complete = false
         while !isStopped(run) {
             let acks = core.withLock { $0.acks }
-            let answer = try await call("POST", "read", body: ["limit": timing.readBatch],
+            var body: [String: Any] = ["limit": timing.readBatch]
+            if run.onWithdrawn != nil {
+                body["withdrawals"] = true
+            }
+            let answer = try await call("POST", "read", body: body,
                                         track: tracker(run, interruptible: false))
             let batch = try parseRead(answer)
+            let withdrawn = try offerWithdrawals(answer, run: run)
+            seen.formUnion(withdrawn)
             complete = batch.remaining == 0
             var fresh: [Message] = []
             core.withLock { c in
-                for message in batch.messages {
+                for message in batch.messages where !withdrawn.contains(message.id) {
                     highest = max(highest, message.id)
                     seen.insert(message.id)
                     if !c.delivered.contains(message.id) && !c.queued.contains(message.id)

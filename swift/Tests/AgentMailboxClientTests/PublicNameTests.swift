@@ -18,10 +18,16 @@ final class PublicNameTests: XCTestCase {
         let _: AgentMailboxClient.MailboxError.Type = AgentMailboxClient.MailboxError.self
         let _: AgentMailboxClient.Credentials.Type = AgentMailboxClient.Credentials.self
         let _: AgentMailboxClient.ConnectionState.Type = AgentMailboxClient.ConnectionState.self
+        let _: AgentMailboxClient.Urgency.Type = AgentMailboxClient.Urgency.self
+        let _: AgentMailboxClient.WithdrawResult.Type = AgentMailboxClient.WithdrawResult.self
+        let _: AgentMailboxClient.WithdrawResult.Recipient.Type = AgentMailboxClient.WithdrawResult.Recipient.self
+        let _: AgentMailboxClient.WithdrawResult.Outcome.Type = AgentMailboxClient.WithdrawResult.Outcome.self
+        let _: AgentMailboxClient.DeliveryState.Type = AgentMailboxClient.DeliveryState.self
+        let _: AgentMailboxClient.DeliveryState.Recipient.Type = AgentMailboxClient.DeliveryState.Recipient.self
         let _: Presence.Type = Presence.self
     }
 
     func testVersion() {
-        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.1.0")
+        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.2.0")
     }
 }
