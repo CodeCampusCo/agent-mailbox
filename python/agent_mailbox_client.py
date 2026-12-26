@@ -950,6 +950,7 @@ class Mailbox:
 
     def _confirm_withdrawal(self, notice):
         mid = notice.id
+        ack_failed = False
 
         def confirm():
             result = self._call("POST", "mark_read", body={"withdrawn": [mid]})
@@ -961,6 +962,9 @@ class Mailbox:
             if mid in self.unacked():
                 try:
                     self.ack(mid)
+                except (MailboxError, OSError):
+                    ack_failed = True
+                    raise
                 finally:
                     # After confirmation the server owes no further notice. Clear local
                     # state even if the plain ack (a server-side no-op) lost its answer.
@@ -972,6 +976,8 @@ class Mailbox:
             log.warning("could not finish withdrawal %s: %s", mid, type(error).__name__)
         finally:
             self._release_withdrawal(notice)
+            if ack_failed:
+                self._request_drain()
 
     def _apply_withdrawal(self, notice, callback):
         if self._notify_withdrawal(notice, callback):

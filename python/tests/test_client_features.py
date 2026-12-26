@@ -10,6 +10,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from support import FAST, FakeCase, amc, until
+from fake_mailbox import Fault
 
 
 class Features(FakeCase):
@@ -418,3 +419,31 @@ class Features(FakeCase):
 
         first, queued, last = asyncio.run(run())
         self.assert_confirmations(first, queued, last)
+
+    def test_failed_withdrawal_ack_drains_mail_behind_wait_cursor(self):
+        sender = self.box("lead@owner")
+        receiver = self.box(timing=replace(FAST, read_batch=1))
+        first, later = [sender.send("robot", body)["id"] for body in ("First", "Later")]
+        self.assertEqual([item.id for item in receiver.read()["messages"]], [first, later])
+        received = []
+        self.fake.hold = 5
+
+        call = self.fake.call
+
+        def fail_plain_ack(method, path, args, token):
+            if path == "/api/mark_read" and json.loads(args).get("ids") == [first]:
+                raise Fault(503, "unavailable")
+            return call(method, path, args, token)
+
+        with patch.object(self.fake, "call", side_effect=fail_plain_ack):
+            receiver.receive(lambda item: received.append(item.id), "features", on_withdrawn=lambda _: None)
+            self.assertTrue(until(lambda: any(path == "/api/wait" and args.get("after") == later
+                                              for _, path, args in list(self.fake.calls))))
+            self.assertEqual(received, [first])
+            self.assertEqual(receiver.unreachable, amc.Unreachable(1, later))
+
+            sender.withdraw(first)
+            self.assertTrue(until(lambda: first not in receiver.unacked()))
+            self.assertTrue(sender.delivery(first)["recipients"][0]["notice_confirmed_at"])
+            self.assertTrue(until(lambda: received == [first, later], 2),
+                            "mail behind the wait cursor stayed unread after the failed plain ack")
