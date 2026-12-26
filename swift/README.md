@@ -11,6 +11,13 @@ acks mail on its own.
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md).
 The Python client in [python/](https://github.com/CodeCampusCo/agent-mailbox/tree/main/python) follows the same rules.
 
+## Changes in 0.2.0
+
+The new `MailboxError.Kind.unsupported` case makes 0.2.0 source-breaking for code that
+switches exhaustively on `MailboxError.Kind`. Add a `default` branch or handle `.unsupported`
+explicitly. Switches over `Urgency` or `WithdrawResult.Outcome` need a `default` branch for
+unfamiliar server values.
+
 ## Install
 
 Add the repository by git URL. Its `Package.swift` is at the repository root; it builds only
@@ -19,7 +26,7 @@ Add the repository by git URL. Its `Package.swift` is at the repository root; it
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.1.0"),
+    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.2.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -109,10 +116,9 @@ let result = try await box.send(to: ["lead", "shop@owner"], text: "The front doo
   consumer never stalls the waits that keep the session's lease. One loop per `Mailbox` at a time.
 - Breaking out of the `for`, cancelling its task, or dropping the sequence stops the loop at once,
   also during a held wait. `onState` is called on the loop's task, not the main actor.
-- Mail stays unread until you ack it, by id, at any later time. A process never hands a message
-  on twice. Delivery is at least once: a new process hands on again what was not acked, with
-  `seenBefore` true. Make your handling idempotent, keyed on `message.id`. `unacked()` lists the
-  ids handed on and not yet acked.
+- Ack mail by id when you have handled it. By default, a restarted process can receive
+  unacked mail again with `seenBefore` set to true. Make your handling idempotent using
+  `message.id`. `unacked()` lists the ids handed on and still awaiting an ack.
 - `onState` reports `ok`, `offline` or `updating` on each change. The loop retries by itself:
   network failures back off from 1 s doubling to 60 s with full jitter, `updating` from 60 s
   doubling to 300 s. After a failure only a wait that completes reports `ok` again and resets the
@@ -120,8 +126,8 @@ let result = try await box.send(to: ["lead", "shop@owner"], text: "The front doo
   arrives from the drain reads between retries.
 - `send` checks 1 to 20 addresses and nonblank text of at most 16,384 UTF-8 bytes. It makes a
   client ID and reuses it when it retries, so a retried send arrives once. A failed send's error
-  carries `clientID`; pass it back to retry. This client keeps no state on disk: pass your own
-  `clientID`, kept across restarts, if a send must survive one.
+  carries `clientID`; pass it back to retry. Keep your own client ID across restarts if a
+  send must survive one.
 - `ack` drops repeated ids and sends the rest in chunks below the server's body limit, one
   `mark_read` request per chunk. It retries a chunk only on `offline` (a network failure, a
   timeout, an unreadable answer, or a 5xx other than `updating`), so an ack whose answer was lost
@@ -131,12 +137,55 @@ let result = try await box.send(to: ["lead", "shop@owner"], text: "The front doo
   error (`revoked`, `updating`, `refused`, `invalid`, `closed`, or `CancellationError`) is thrown at
   once, with no retry; `close()` also ends a wait between attempts with `closed`. Chunks acked
   before the error stay acked, and the rest stay in `unacked()`.
-- The receive loop never acks and never retries a failed ack: that is up to you. Catch an ack's
+- The app acks ordinary mail. Catch an ack's
   error inside the `for`, as above, so an outage does not end the loop, and ack `unacked()` again
   later. An ack can fail while the loop stays `ok`, so the example also acks `unacked()` with each
   message. `unacked()` also lists a message the loop body has been handed and not finished: here
   the body only prints, but if yours must finish before an ack, keep your own list of failed ids
   and ack those in `onState` instead.
+
+### Urgency, replies, and delivery
+
+```swift
+let reply = try await box.send(to: [message.sender], text: "I can help.",
+                               urgency: .urgent, re: message.id)
+let delivery = try await box.delivery(id: reply.id)
+let withdrawal = try await box.withdraw(id: reply.id)
+```
+
+`Message.urgency` defaults to `.normal` when the server omits it. The SDK preserves unfamiliar
+urgency strings in `Urgency.rawValue`. When sending, use `.normal` or `.urgent`. Other values
+throw `invalid` before a request is made.
+`Message.re` holds the id of the message this answers, when supplied. The recipient decides
+how to handle urgency.
+
+`delivery(id:)` gives the fetched, acked, withdrawn and notice-confirmed times for each
+recipient. Each time is an optional ISO string. `withdraw(id:)` takes back a message you sent.
+The known recipient outcomes are `.removed` before fetch, `.noticeOwed` after fetch, and
+`.noticeConfirmed` after the recipient confirms the notice. Handle unfamiliar values using
+`WithdrawResult.Outcome.rawValue`. A fetched copy may already have been shown or spoken.
+Repeating a withdrawal reports current outcomes and the original time.
+
+### Withdrawal notices
+
+Pass an async throwing closure to `messages(session:onState:onWithdrawn:)` to opt in.
+Mail still queued in the SDK is dropped as soon as its notice arrives. The callback receives
+an id during a pull, after the app has finished handling any message already yielded. It can
+also receive ids the app never saw. Remove the id from any queue the app maintains. A successful
+callback lets the SDK confirm the notice and clear the id from `unacked()`. If the callback
+throws, the notice stays owed and can be delivered again.
+
+`withdrawalsSupported` tracks whether the latest opted-in answer carried the notice array.
+The loop keeps receiving if the array is missing. Feature sends and the three new endpoints
+throw `MailboxError.Kind.unsupported` on an old server. Calls can succeed after the server
+updates.
+
+### Activity
+
+Use `try await box.setActivity("working")` to set the receive session's activity. The server
+accepts `"idle"`, `"working"`, `"waiting"` and `nil` to clear it. The SDK remembers a successful
+setting and restores it after every join. `list()` preserves the server's aggregate activity
+string in `Agent.activity`, including values the client does not yet recognize.
 
 ### Sleep and wake
 
@@ -185,6 +234,7 @@ error code, only when it is a plain code). Match with
 | `invalid` | 400, or a request the client refuses to send | fix the request |
 | `refused` | 403, 404, 413, 429, 507, a redirect | read `code` (`unknown_address`, `recipient_full`, ...) |
 | `closed` | a call after `close()` | make a new `Mailbox` |
+| `unsupported` | server lacks the requested mailbox feature | retry after the server updates |
 
 In the receive loop a 408 or 429 (from a proxy, say) backs off as `offline` does.
 

@@ -40,11 +40,15 @@ func seconds(_ duration: Duration) -> Double {
 final class Run: Sendable {
     let id: Int
     let inbox: Inbox
+    let session: String
+    let onWithdrawn: (@Sendable (String) async throws -> Void)?
     let kick = Event()
 
-    init(id: Int, inbox: Inbox) {
+    init(id: Int, inbox: Inbox, session: String, onWithdrawn: (@Sendable (String) async throws -> Void)?) {
         self.id = id
         self.inbox = inbox
+        self.session = session
+        self.onWithdrawn = onWithdrawn
     }
 }
 
@@ -56,6 +60,8 @@ struct RunState {
     var retry = false  // retryNow(): the next failure does not count and the backoff restarts
     // Run.kick is set only with `retry` (or on stop) and cleared only with it, by takeRetry().
     var tracked: RequestHandle?
+    var joined = false
+    var rejoin = false
 }
 
 struct Core {
@@ -69,6 +75,11 @@ struct Core {
     var unreachable: Unreachable?
     var current: RunState?
     var runs = 0
+    var featuresSupported = false
+    var featureGeneration = 0
+    var withdrawalsSupported = false
+    var withdrawalWarningAt = -Double.infinity
+    var activity: ActivitySetting?
 }
 
 enum LoopSignal: Error {
@@ -81,8 +92,8 @@ enum LoopSignal: Error {
 /// Mail stays unread until you `ack` it, by id, at any later time. Delivery is at least once:
 /// a new process hands on again everything not acked, with `seenBefore` true.
 public final class Mailbox: Sendable {
-    /// The client's version. Its first release will be the git tag of the same name.
-    public static let version = "0.1.0"
+    /// The client's version.
+    public static let version = "0.2.0"
 
     public let credentials: Credentials
     public let kind: String
@@ -91,6 +102,7 @@ public final class Mailbox: Sendable {
     let hooks: Hooks
     let transport: Transport
     let core = Locked(Core())
+    let activityGate = ActivityGate()
     let closing = Event()  // set by close(): ends the backoff of a send or ack at once
 
     public var address: String {
@@ -177,6 +189,12 @@ public final class Mailbox: Sendable {
     /// same client ID, so a retried send arrives once. An error carries `clientID`: pass it back to
     /// retry once more. Pass your own `clientID`, kept across restarts, if a send must survive one.
     public func send(to recipients: [String], text: String, clientID: String? = nil) async throws -> SendResult {
+        try await send(to: recipients, text: text, clientID: clientID, urgency: nil)
+    }
+
+    /// Sends with optional urgency and the ID of the message this answers.
+    public func send(to recipients: [String], text: String, clientID: String? = nil,
+                     urgency: Urgency? = nil, re: String? = nil) async throws -> SendResult {
         if !(1...maxRecipients).contains(recipients.count) {
             throw MailboxError(.invalid, "send to 1 to \(maxRecipients) addresses")
         }
@@ -194,9 +212,20 @@ public final class Mailbox: Sendable {
         if clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || clientID.utf16.count > 256 {
             throw MailboxError(.invalid, "clientID must be nonblank and at most 256 UTF-16 code units")
         }
-        let body: [String: Any] = ["to": recipients, "text": text, "client_id": clientID]
+        if let urgency, urgency != .normal && urgency != .urgent {
+            throw MailboxError(.invalid, "urgency must be urgent or normal")
+        }
+        if let re, !isMessageID(re) {
+            throw MailboxError(.invalid, "Invalid message id")
+        }
+        var body: [String: Any] = ["to": recipients, "text": text, "client_id": clientID]
+        body["urgency"] = urgency?.rawValue
+        body["re"] = re
         do {
             let result = try await retrying { () async throws -> SendResult in
+                if urgency != nil || re != nil {
+                    try await requireFeatures()
+                }
                 let answer = try await call("POST", "send", body: body)
                 guard let id = answer["id"] as? String, let recipients = answer["recipients"] as? [Any] else {
                     throw MailboxError(.offline, "could not read the mailbox server's answer to a send")
@@ -222,7 +251,8 @@ public final class Mailbox: Sendable {
                 throw MailboxError.unreadable
             }
             return Agent(presence: try Presence(json: item), displayName: item["display_name"] as? String,
-                         kind: item["kind"] as? String, card: item["card"] as? String)
+                         kind: item["kind"] as? String, card: item["card"] as? String,
+                         activity: item["activity"] as? String)
         }, unread: unread)
     }
 

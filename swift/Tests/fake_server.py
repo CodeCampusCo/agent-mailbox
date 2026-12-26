@@ -18,10 +18,34 @@ from http.server import BaseHTTPRequestHandler
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests"))
 
-from fake_mailbox import FakeMailbox, LocalHTTPServer  # noqa: E402
+from fake_mailbox import FakeMailbox, LocalHTTPServer, STALL  # noqa: E402
 
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
-            "storage_full", "daily_limit", "send_responses"}
+            "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths", "stall_mark",
+            "future_values"}
+
+
+class SwiftFakeMailbox(FakeMailbox):
+    stall_mark = False
+    future_values = False
+
+    def call(self, method, path, args, token):
+        if self.stall_mark and method == "POST" and path == "/api/mark_read":
+            # Record the request without applying it. Any later request proceeds normally.
+            self.stall_mark = False
+            self.calls.append((method, path, json.loads(args)))
+            return STALL
+        response = super().call(method, path, args, token)
+        if not self.future_values or not isinstance(response, dict):
+            return response
+        for item in response.get("messages", []) + response.get("pending", []):
+            item["urgency"] = "critical"
+        for agent in response.get("agents", []):
+            agent["activity"] = "reviewing"
+        if path == "/api/withdraw":
+            for recipient in response["recipients"]:
+                recipient["outcome"] = "notice_deferred"
+        return response
 
 
 class Reply:
@@ -114,7 +138,7 @@ class Flood:
 
 
 def main():
-    fake = FakeMailbox()
+    fake = SwiftFakeMailbox()
     offset = [0.0]
     fake.now = lambda: time.time() + offset[0]
     codes = [0]
@@ -161,6 +185,9 @@ def main():
             return sum(1 for _, path, body in fake.calls if path == "/api/join" and body.get("force"))
         if op == "waiters":
             return sum(fake.waiters.values())
+        if op == "expire_session":
+            fake.leases.pop((args["address"], args["session"]), None)
+            return None
         if op == "advance":
             offset[0] += args["seconds"]
             return None
