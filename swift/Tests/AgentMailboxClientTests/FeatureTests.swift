@@ -89,6 +89,40 @@ final class FeatureTests: FakeCase {
         XCTAssertNil(message.re)
     }
 
+    func testFutureWireValuesArePreserved() async throws {
+        try fake.set("future_values", true)
+        let robot = try await box()
+        let lead = try await box("lead@owner")
+        let consumer = try consume(robot)
+        let waiting = try await until { try fake.waiters() > 0 }
+        XCTAssertTrue(waiting)
+        let sent = try await lead.send(to: ["robot"], text: "future values")
+        let received = await until { consumer.ids == [sent.id] }
+        XCTAssertTrue(received)
+        XCTAssertEqual(consumer.messages.all.first?.urgency.rawValue, "critical")
+
+        let read = try await robot.read()
+        XCTAssertEqual(read.messages.first?.urgency.rawValue, "critical")
+        let directory = try await robot.list()
+        let agent = try XCTUnwrap(directory.agents.first { $0.address == robot.address })
+        XCTAssertEqual(agent.activity, "reviewing")
+        let withdrawn = try await lead.withdraw(id: sent.id)
+        XCTAssertEqual(withdrawn.recipients.first?.outcome.rawValue, "notice_deferred")
+        let delivered = try await lead.delivery(id: sent.id)
+        XCTAssertEqual(delivered.id, sent.id)
+    }
+
+    func testUnknownUrgencyAndActivityAreRejectedBeforeRequests() async throws {
+        let robot = try await box()
+        _ = await assertKind(.invalid) {
+            _ = try await robot.send(to: ["lead"], text: "unknown", urgency: Urgency(rawValue: "critical"))
+        }
+        _ = await assertKind(.invalid) { try await robot.setActivity("reviewing") }
+        XCTAssertEqual(try fake.calls("list"), 0)
+        XCTAssertEqual(try fake.calls("send"), 0)
+        XCTAssertEqual(try fake.calls("activity"), 0)
+    }
+
     func testFeatureSendRetryKeepsClientIDAndFields() async throws {
         let lead = try await box("lead@owner")
         let robot = try await box()

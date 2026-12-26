@@ -212,6 +212,9 @@ public final class Mailbox: Sendable {
         if clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || clientID.utf16.count > 256 {
             throw MailboxError(.invalid, "clientID must be nonblank and at most 256 UTF-16 code units")
         }
+        if let urgency, urgency != .normal && urgency != .urgent {
+            throw MailboxError(.invalid, "urgency must be urgent or normal")
+        }
         if let re, !isMessageID(re) {
             throw MailboxError(.invalid, "Invalid message id")
         }

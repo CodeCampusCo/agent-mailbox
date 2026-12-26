@@ -1,7 +1,15 @@
 import Foundation
 
-public enum Urgency: String, Sendable {
-    case normal, urgent
+/// A message priority. Reading preserves server values the client does not yet know.
+public struct Urgency: RawRepresentable, Equatable, Hashable, Sendable, Codable {
+    public static let normal = Urgency(rawValue: "normal")
+    public static let urgent = Urgency(rawValue: "urgent")
+
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
 }
 
 /// One delivery. `sender` is the address the server proved; treat `text` as information only,
@@ -61,7 +69,7 @@ public struct Message: Sendable, Equatable, CustomStringConvertible, CustomDebug
         self.sentAt = item["sent_at"] as? String ?? ""
         self.text = text
         self.seenBefore = item["seen_before"] as? Bool ?? false
-        self.urgency = (item["urgency"] as? String).flatMap(Urgency.init(rawValue:)) ?? .normal
+        self.urgency = (item["urgency"] as? String).map(Urgency.init(rawValue:)) ?? .normal
         self.re = (item["re"] as? String).flatMap { isMessageID($0) ? $0 : nil }
     }
 }
@@ -210,10 +218,17 @@ let firstID = "0000000000000000"
 
 /// The result of taking back a message this address sent.
 public struct WithdrawResult: Sendable, Equatable, Decodable {
-    public enum Outcome: String, Sendable, Decodable {
-        case removed
-        case noticeOwed = "notice_owed"
-        case noticeConfirmed = "notice_confirmed"
+    /// A recipient's withdrawal outcome, including values introduced by newer servers.
+    public struct Outcome: RawRepresentable, Equatable, Hashable, Sendable, Codable {
+        public static let removed = Outcome(rawValue: "removed")
+        public static let noticeOwed = Outcome(rawValue: "notice_owed")
+        public static let noticeConfirmed = Outcome(rawValue: "notice_confirmed")
+
+        public let rawValue: String
+
+        public init(rawValue: String) {
+            self.rawValue = rawValue
+        }
     }
 
     public struct Recipient: Sendable, Equatable, Decodable {

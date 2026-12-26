@@ -31,6 +31,20 @@ final class PublicNameTests: XCTestCase {
         XCTAssertEqual(AgentMailboxClient.MailboxError.Kind.unsupported.rawValue, "unsupported")
     }
 
+    func testOpenValuesUseSingleStringCoding() throws {
+        let urgency = AgentMailboxClient.Urgency(rawValue: "critical")
+        let outcome = AgentMailboxClient.WithdrawResult.Outcome(rawValue: "notice_deferred")
+        XCTAssertEqual(Set([urgency, .urgent]).count, 2)
+        XCTAssertEqual(Set([outcome, .noticeOwed]).count, 2)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        XCTAssertEqual(try encoder.encode(urgency), Data("\"critical\"".utf8))
+        XCTAssertEqual(try encoder.encode(outcome), Data("\"notice_deferred\"".utf8))
+        XCTAssertEqual(try decoder.decode(AgentMailboxClient.Urgency.self, from: encoder.encode(urgency)), urgency)
+        XCTAssertEqual(try decoder.decode(AgentMailboxClient.WithdrawResult.Outcome.self,
+                                          from: encoder.encode(outcome)), outcome)
+    }
+
     func testVersion() {
         XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.2.0")
     }

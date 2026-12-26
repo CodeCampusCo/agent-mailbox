@@ -21,11 +21,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests")
 from fake_mailbox import FakeMailbox, LocalHTTPServer, STALL  # noqa: E402
 
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
-            "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths", "stall_mark"}
+            "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths", "stall_mark",
+            "future_values"}
 
 
 class SwiftFakeMailbox(FakeMailbox):
     stall_mark = False
+    future_values = False
 
     def call(self, method, path, args, token):
         if self.stall_mark and method == "POST" and path == "/api/mark_read":
@@ -33,7 +35,17 @@ class SwiftFakeMailbox(FakeMailbox):
             self.stall_mark = False
             self.calls.append((method, path, json.loads(args)))
             return STALL
-        return super().call(method, path, args, token)
+        response = super().call(method, path, args, token)
+        if not self.future_values or not isinstance(response, dict):
+            return response
+        for item in response.get("messages", []) + response.get("pending", []):
+            item["urgency"] = "critical"
+        for agent in response.get("agents", []):
+            agent["activity"] = "reviewing"
+        if path == "/api/withdraw":
+            for recipient in response["recipients"]:
+                recipient["outcome"] = "notice_deferred"
+        return response
 
 
 class Reply:

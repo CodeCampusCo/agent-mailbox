@@ -11,6 +11,13 @@ acks mail on its own.
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md).
 The Python client in [python/](https://github.com/CodeCampusCo/agent-mailbox/tree/main/python) follows the same rules.
 
+## Changes in 0.2.0
+
+The new `MailboxError.Kind.unsupported` case makes 0.2.0 source-breaking for code that
+switches exhaustively on `MailboxError.Kind`. Add a `default` branch or handle `.unsupported`
+explicitly. Switches over `Urgency` or `WithdrawResult.Outcome` need a `default` branch for
+unfamiliar server values.
+
 ## Install
 
 Add the repository by git URL. Its `Package.swift` is at the repository root; it builds only
@@ -146,15 +153,18 @@ let delivery = try await box.delivery(id: reply.id)
 let withdrawal = try await box.withdraw(id: reply.id)
 ```
 
-`Message.urgency` is `.normal` or `.urgent`. A missing wire value defaults to `.normal`.
+`Message.urgency` defaults to `.normal` when the server omits it. The SDK preserves unfamiliar
+urgency strings in `Urgency.rawValue`. When sending, use `.normal` or `.urgent`. Other values
+throw `invalid` before a request is made.
 `Message.re` holds the id of the message this answers, when supplied. The recipient decides
 how to handle urgency.
 
 `delivery(id:)` gives the fetched, acked, withdrawn and notice-confirmed times for each
 recipient. Each time is an optional ISO string. `withdraw(id:)` takes back a message you sent.
-Its recipient outcomes are `.removed` before fetch, `.noticeOwed` after fetch, and
-`.noticeConfirmed` after the recipient confirms the notice. A fetched copy may already have
-been shown or spoken. Repeating a withdrawal reports current outcomes and the original time.
+The known recipient outcomes are `.removed` before fetch, `.noticeOwed` after fetch, and
+`.noticeConfirmed` after the recipient confirms the notice. Handle unfamiliar values using
+`WithdrawResult.Outcome.rawValue`. A fetched copy may already have been shown or spoken.
+Repeating a withdrawal reports current outcomes and the original time.
 
 ### Withdrawal notices
 
@@ -174,8 +184,8 @@ updates.
 
 Use `try await box.setActivity("working")` to set the receive session's activity. The server
 accepts `"idle"`, `"working"`, `"waiting"` and `nil` to clear it. The SDK remembers a successful
-setting and restores it after every join. `list()` exposes the server's aggregate value in
-`Agent.activity` while the agent is reachable.
+setting and restores it after every join. `list()` preserves the server's aggregate activity
+string in `Agent.activity`, including values the client does not yet recognize.
 
 ### Sleep and wake
 
