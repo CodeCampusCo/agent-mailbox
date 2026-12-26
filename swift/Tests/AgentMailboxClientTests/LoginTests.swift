@@ -127,6 +127,20 @@ final class LoginTests: FakeCase {
         XCTAssertEqual(credentials.token, valid)
     }
 
+    func testRedeemTimesOutDuringTricklingResponse() async throws {
+        let server = try XCTUnwrap(fake.command("reply", [
+            "status": 200, "body": #"{"address":"robot@owner","token":"example"}"#, "byte_interval": 0.06,
+        ]) as? String)
+        let url = try XCTUnwrap(URL(string: server))
+        let started = ContinuousClock.now
+        _ = await assertKind(.offline) {
+            _ = try await redeem(url: url, code: "code", kind: "robot", timeout: 0.7)
+        }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(1.5), "redeem exceeded its overall deadline")
+        let requests = try fake.command("reply_requests", ["url": server]) as? [String]
+        XCTAssertEqual(requests, ["/api/redeem"])
+    }
+
     func testControlCharactersInCredentialsAreInvalid() throws {
         let url = fake.url.absoluteString
         let cases: [(String, String, String)] = [

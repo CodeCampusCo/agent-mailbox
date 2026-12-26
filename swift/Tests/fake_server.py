@@ -13,6 +13,7 @@ import socket
 import sys
 import threading
 import time
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,7 +58,7 @@ class SwiftFakeMailbox(FakeMailbox):
 class Reply:
     """A server that answers every request with one fixed status, body and headers."""
 
-    def __init__(self, status, body, headers):
+    def __init__(self, status, body, headers, byte_interval=0):
         server = self
         self.requests = []
 
@@ -70,7 +71,13 @@ class Reply:
                     self.send_header(key, value)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                if byte_interval:
+                    with suppress(OSError):
+                        for byte in body:
+                            self.wfile.write(bytes([byte]))
+                            time.sleep(byte_interval)
+                else:
+                    self.wfile.write(body)
 
             do_GET = do_POST = handle_any
 
@@ -202,7 +209,8 @@ def main():
         if op == "user_agents":
             return sorted(set(a for a in fake.user_agents if a))
         if op == "reply":  # a server that answers everything with this status and body
-            server = Reply(args["status"], args.get("body", "").encode("utf-8"), args.get("headers", {}))
+            server = Reply(args["status"], args.get("body", "").encode("utf-8"), args.get("headers", {}),
+                           args.get("byte_interval", 0))
             replies[server.url] = server
             return server.url
         if op == "reply_requests":
