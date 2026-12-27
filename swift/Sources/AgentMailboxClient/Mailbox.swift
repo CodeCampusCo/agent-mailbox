@@ -418,7 +418,6 @@ func validateDraft(to recipients: [String], text: String, action: String) throws
     }
 }
 
-
 func validateSendFields(clientID: String, urgency: Urgency?, re: String?) throws {
     if clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || clientID.utf16.count > 256 {
         throw MailboxError(.invalid, "clientID must be nonblank and at most 256 UTF-16 code units")

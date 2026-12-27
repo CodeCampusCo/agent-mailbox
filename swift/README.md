@@ -5,11 +5,17 @@ service. It logs in once with a code from the server's web page, then sends, lis
 acks mail on its own.
 
 - Swift 5.10 or later (swift-tools-version 5.10), macOS 14 or later.
-- No third-party dependencies: Foundation and `URLSession` only.
+- Foundation and `URLSession` for HTTP. Confirmation uses CryptoKit on macOS and Swift Crypto on Linux.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md).
 The Python client in [python/](https://github.com/CodeCampusCo/agent-mailbox/tree/main/python) follows the same rules.
+
+## Changes in 0.4.0
+
+`Mailbox.send` supports signed confirmation. Use a caller-provided `ConfirmationSigner` or
+one of the SDK's signers. Existing send overloads still work and throw `ConfirmationError`
+when the server requires confirmation.
 
 ## Changes in 0.3.0
 
@@ -36,7 +42,7 @@ Add the repository by git URL. Its `Package.swift` is at the repository root; it
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.3.0"),
+    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.4.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -197,6 +203,69 @@ the recorded verdict. Received messages can carry `check`. Absent is not ordinar
 Treat `.unchecked` at least as cautiously as `.sensitive`.
 On a device, a check that returns `invalid` with HTTP 400 or `refused` with HTTP 404,
 413, 429 or 507 means the send would also fail. Tell the person and skip the confirmation press.
+
+### Confirm a send
+
+Send first with a client ID you keep for the draft. The server can accept the send immediately
+or refuse it with HTTP 428. Catch `ConfirmationError` and branch on its typed `code`. With
+`.confirmationRequired`, keep the original draft, `clientID`, and `challenge` for the confirmation screen.
+The error also carries `check` and `checkID`. With `.noKey`, the send was refused and has no
+challenge. The owner must approve a key before the client can sign.
+
+Show the exact text and resolved recipients. Sign only on a press or touch. A spoken yes never signs.
+Compare the challenge sender with the mailbox's own address and the challenge recipient set with
+the resolved addresses the person saw. `Mailbox.signConfirmation` makes both comparisons and uses
+the mailbox's configured URL for the signature. Supply the displayed recipients independently of
+the received challenge.
+
+Call this from the press or touch handler with the draft and challenge from the refused send:
+
+```swift
+let confirmation = try await box.signConfirmation(
+    signer: signer, challenge: challenge, text: text, clientID: clientID,
+    urgency: urgency, re: replyID, expectedTo: displayedRecipients
+)
+let sent = try await box.send(
+    to: originalRecipients, text: text, clientID: clientID,
+    urgency: urgency, re: replyID, confirmation: confirmation
+)
+```
+
+Keep the original text, recipients, client ID, urgency and reply ID for the signed send. If the
+signed send returns a fresh challenge for the same draft, one re-sign is allowed for that press
+or touch. After that, ask again. Refresh a challenge only after a new act by the person.
+If the server returns `updating`, retry later through the same confirmation flow.
+
+### Enrol a confirmation key
+
+The SDK accepts any `ConfirmationSigner` that exposes a 91-byte DER P-256 SPKI and returns a
+64-byte raw ECDSA signature over the input using SHA-256. `SoftwareConfirmationSigner` generates
+a key or loads one from its raw private bytes. If you persist a software key, protect it at
+least as well as the mailbox token.
+
+On a supported Mac, check `SecureEnclaveConfirmationSigner.isAvailable`. Create a signer with
+`.biometryCurrentSet` or `.userPresence` and save it with `save(to:)` to a file in your app's
+Application Support directory. Reopen the same file with `init(contentsOf:)`. The file holds a
+wrapped key bound to this device. Key creation is available after the first unlock and each
+signature uses a fresh authentication context.
+
+```swift
+let enrolment = try await box.enrolKey(signer: signer)
+```
+
+Enrolment signs a proof of possession and returns the key ID, fingerprint and `.pending` or
+`.active` state. Show the fingerprint so the owner can compare it and approve the key on the
+owner page. A Secure Enclave proof requires authentication. Resubmitting the proof for the same
+key returns its current state. An old server throws `MailboxError` with kind `.unsupported`.
+The next enrolment attempt tries the route again.
+
+`ConfirmationKeyInfo(publicSPKI:)` computes the ID and fingerprint locally. The free
+`confirmationProofBytes`, `confirmationBytes` and `signConfirmation` functions are available
+for callers that manage their own request flow. Use your configured URL for the origin.
+
+A `ConfirmationError` carries the HTTP status and typed code. For a signed send the server can
+also refuse with `.keyInactive` or `.badSignature`. Enrolment can fail with `.badProof`,
+`.keyRevoked`, `.keyOtherAgent` or `.tooManyPending`.
 
 ### Withdrawal notices
 

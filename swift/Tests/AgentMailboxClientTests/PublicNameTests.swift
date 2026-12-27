@@ -27,6 +27,16 @@ final class PublicNameTests: XCTestCase {
         let _: AgentMailboxClient.WithdrawResult.Outcome.Type = AgentMailboxClient.WithdrawResult.Outcome.self
         let _: AgentMailboxClient.DeliveryState.Type = AgentMailboxClient.DeliveryState.self
         let _: AgentMailboxClient.DeliveryState.Recipient.Type = AgentMailboxClient.DeliveryState.Recipient.self
+        let _: any AgentMailboxClient.ConfirmationSigner.Type = AgentMailboxClient.SoftwareConfirmationSigner.self
+        let _: AgentMailboxClient.ConfirmationChallenge.Type = AgentMailboxClient.ConfirmationChallenge.self
+        let _: AgentMailboxClient.SendConfirmation.Type = AgentMailboxClient.SendConfirmation.self
+        let _: AgentMailboxClient.ConfirmationError.Type = AgentMailboxClient.ConfirmationError.self
+        let _: AgentMailboxClient.ConfirmationMismatch.Type = AgentMailboxClient.ConfirmationMismatch.self
+        let _: AgentMailboxClient.ConfirmationKeyInfo.Type = AgentMailboxClient.ConfirmationKeyInfo.self
+        let _: AgentMailboxClient.ConfirmationEnrolment.Type = AgentMailboxClient.ConfirmationEnrolment.self
+        #if canImport(CryptoKit) && canImport(LocalAuthentication) && canImport(Security)
+        let _: any AgentMailboxClient.ConfirmationSigner.Type = AgentMailboxClient.SecureEnclaveConfirmationSigner.self
+        #endif
         let _: Presence.Type = Presence.self
 
         XCTAssertEqual(AgentMailboxClient.Urgency.normal.rawValue, "normal")
@@ -49,7 +59,7 @@ final class PublicNameTests: XCTestCase {
     }
 
     func testVersion() {
-        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.3.0")
+        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.4.0")
     }
 
     func testCheckOutcomeUsesSingleStringCoding() throws {
