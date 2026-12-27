@@ -1484,10 +1484,12 @@ def _finish_open_workers():
 class AsyncMailbox:
     """The same calls as coroutines. With no supplied executor, send, withdraw, delivery,
     set_activity, list, read and resend_outbox share one owned worker. A second worker handles
-    ack, and a third stores handed-on ids when state is enabled and confirms withdrawals.
-    A supplied executor handles those three groups of operations. Each check uses its own
-    worker even with a supplied executor. The receive loop has a separate thread, and close
-    waits on the event loop. The event loop's default executor is never used."""
+    calls to the public ack method. A third handles withdrawal confirmations, including
+    their internal ack, and stores handed-on ids when state_dir is set. A supplied executor
+    handles those three groups instead. Each check uses its own worker even with a supplied
+    executor. The receive loop has a separate thread. Without state_dir, handoff bookkeeping
+    runs on the event loop, as do on_state, on_withdrawn and close's polling. The event loop's
+    default executor is never used."""
 
     def __init__(self, credentials, state_dir=None, *, executor=None, **kwargs):
         if executor is not None and not isinstance(executor, Executor):

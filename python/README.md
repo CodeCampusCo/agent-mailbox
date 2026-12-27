@@ -175,12 +175,14 @@ Ack promptly.
 ## asyncio
 
 `AsyncMailbox` offers the same calls as coroutines. It never uses the event loop's default
-executor. It uses separate worker threads for `ack`, for storing handed-on ids and confirming
-withdrawals, and for other calls such as `send`, `list`, `read` and `resend_outbox`. A held
-`ack` can run while the iterator handles later withdrawals and delivers later messages.
-Hand-offs queue behind withdrawal confirmations on their shared worker, so a stalled confirmation
-can still delay later mail. Calls on the same thread run one at a time, in order. If you pass an
-`executor`, those calls run there instead. Each `await box.check(...)` uses its own worker,
+executor. By default, it uses separate workers for public `ack` calls, for withdrawal confirmations
+(including their internal ack), and for other calls such as `send`, `list`, `read` and `resend_outbox`.
+With `state_dir` set, handed-on ids are stored on the withdrawal confirmation worker, so a stalled
+confirmation can delay that work. Without `state_dir`, handoff bookkeeping runs on the event loop.
+If you pass an `executor`, it takes the place of the three workers. The iterator can handle later
+withdrawals and deliver later messages during a held public `ack` with the owned workers or an
+executor with enough available threads. With a single-thread executor, calls submitted to it queue
+behind each other. Each `await box.check(...)` uses its own worker,
 even with a supplied executor. In-flight checks, like login requests, can be
 cut short at interpreter exit. For the mailbox's other daemon workers, interpreter exit waits
 for pending calls while the mailbox is open. The receive thread
