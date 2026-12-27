@@ -247,7 +247,18 @@ On a supported Mac, check `SecureEnclaveConfirmationSigner.isAvailable`. Create 
 `.biometryCurrentSet` or `.userPresence` and save it with `save(to:)` to a file in your app's
 Application Support directory. Reopen the same file with `init(contentsOf:)`. The file holds a
 wrapped key bound to this device. Key creation is available after the first unlock and each
-signature uses a fresh authentication context.
+signature uses a fresh authentication context. To set a localized reason for one operation,
+pass `signer.withPromptReason("Confirm message to the displayed recipient")` to
+`signConfirmation` or `enrolKey`.
+
+When the person cancels the prompt, treat `LAError.userCancel` or `errSecUserCanceled` as a
+decline. Cancelling the Swift task dismisses the prompt and throws `CancellationError`.
+On a locked screen the system can return `LAError.notInteractive` or
+`errSecInteractionNotAllowed`. When Touch ID is unavailable, unenrolled or locked out it can
+return `LAError.biometryNotAvailable`, `LAError.biometryNotEnrolled`, or
+`LAError.biometryLockout`. Treat these failures as awaiting a new confirmation. Apple can return
+Security errors with a LocalAuthentication error under `NSUnderlyingErrorKey`. The SDK
+propagates the original system error.
 
 ```swift
 let enrolment = try await box.enrolKey(signer: signer)

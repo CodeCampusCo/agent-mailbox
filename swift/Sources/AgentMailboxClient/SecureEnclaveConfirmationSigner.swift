@@ -1,5 +1,6 @@
 #if canImport(CryptoKit) && canImport(LocalAuthentication) && canImport(Security)
 import CryptoKit
+import Dispatch
 import Foundation
 import LocalAuthentication
 import Security
@@ -16,6 +17,7 @@ public struct SecureEnclaveConfirmationSigner: ConfirmationSigner {
 
     private let wrappedKey: Data
     public let publicSPKI: Data
+    private let promptReason: String?
 
     /// Creates a new key. Supply a file within your app's Application Support directory to save it.
     public init(access: Access) throws {
@@ -35,6 +37,7 @@ public struct SecureEnclaveConfirmationSigner: ConfirmationSigner {
                                                            authenticationContext: nil)
         wrappedKey = key.dataRepresentation
         publicSPKI = key.publicKey.derRepresentation
+        promptReason = nil
     }
 
     /// Loads a wrapped key from your app's Application Support directory.
@@ -43,6 +46,7 @@ public struct SecureEnclaveConfirmationSigner: ConfirmationSigner {
         let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data, authenticationContext: nil)
         wrappedKey = data
         publicSPKI = key.publicKey.derRepresentation
+        promptReason = nil
     }
 
     /// Writes the wrapped key to a file in your app's Application Support directory.
@@ -50,15 +54,71 @@ public struct SecureEnclaveConfirmationSigner: ConfirmationSigner {
         try writeAtomically(wrappedKey, to: file)
     }
 
+    private init(wrappedKey: Data, publicSPKI: Data, promptReason: String?) {
+        self.wrappedKey = wrappedKey
+        self.publicSPKI = publicSPKI
+        self.promptReason = promptReason
+    }
+
+    /// Returns the same key with a localized reason for its next use in a signing or enrolment call.
+    public func withPromptReason(_ reason: String?) -> Self {
+        Self(wrappedKey: wrappedKey, publicSPKI: publicSPKI, promptReason: reason)
+    }
+
+    /// Signs after system authentication. Task cancellation dismisses the prompt and throws
+    /// `CancellationError`. A person cancelling can surface as `LAError.userCancel` or a
+    /// Security error such as `errSecUserCanceled`. A locked screen can surface as
+    /// `LAError.notInteractive` or `errSecInteractionNotAllowed`. Unavailable, unenrolled or
+    /// locked-out biometry can surface as `LAError.biometryNotAvailable`,
+    /// `LAError.biometryNotEnrolled`, `LAError.biometryLockout` or a Security error.
+    /// System errors propagate directly, including any underlying LocalAuthentication error.
     public func sign(_ message: Data) async throws -> Data {
+        try await runEnclaveSignature(context: EnclaveAuthenticationContext(), reason: promptReason) { context in
+            let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: wrappedKey,
+                                                               authenticationContext: context.value)
+            return try key.signature(for: message).rawRepresentation
+        }
+    }
+}
+
+protocol EnclaveAuthentication: AnyObject, Sendable {
+    var localizedReason: String { get set }
+    func invalidate()
+}
+
+/// The reason is set before sharing the context. invalidate() may run during authentication.
+private final class EnclaveAuthenticationContext: EnclaveAuthentication, @unchecked Sendable {
+    let value = LAContext()
+
+    var localizedReason: String {
+        get { value.localizedReason }
+        set { value.localizedReason = newValue }
+    }
+
+    func invalidate() {
+        value.invalidate()
+    }
+}
+
+func runEnclaveSignature<Context: EnclaveAuthentication>(
+    context: Context, reason: String?, operation: @escaping @Sendable (Context) throws -> Data
+) async throws -> Data {
+    if let reason {
+        context.localizedReason = reason
+    }
+    defer { context.invalidate() }
+    return try await withTaskCancellationHandler {
         try Task.checkCancellation()
-        let context = LAContext()
-        defer { context.invalidate() }
-        let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: wrappedKey,
-                                                           authenticationContext: context)
-        let signature = try key.signature(for: message).rawRepresentation
+        let result: Result<Data, Error> = await withCheckedContinuation { continuation in
+            let queue = DispatchQueue(label: "AgentMailboxClient.SecureEnclave", qos: .userInitiated)
+            queue.async {
+                continuation.resume(returning: Result { try operation(context) })
+            }
+        }
         try Task.checkCancellation()
-        return signature
+        return try result.get()
+    } onCancel: {
+        context.invalidate()
     }
 }
 #endif
