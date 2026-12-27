@@ -117,9 +117,12 @@ The sync core works on its own; the async helpers are a thin layer over it.
 | `AsyncMailbox` | the same calls as coroutines; `async for message in box.messages(session, on_state=None)` |
 
 - `Message` holds the contract's fields. Ack is by id on the mailbox, not tied to the iterator.
-- `AsyncMailbox` never uses the event loop's default executor, which the Pi robot keeps for audio reads.
-  The receive thread hands messages to the loop with `loop.call_soon_threadsafe`. Send, list and ack run
-  on a single worker thread the client owns, or on an executor the caller passes.
+- `AsyncMailbox` never uses the event loop's default executor.
+  The receive thread hands messages to the loop with `loop.call_soon_threadsafe`. By default, the client
+  owns one worker for `send`, `withdraw`, `delivery`, `set_activity`, `list`, `read` and `resend_outbox`,
+  another for public `ack` calls, and a third for withdrawal confirmations (including their internal
+  ack) and storing handed-on ids when `state_dir` is set. A supplied executor handles those operations
+  instead. Each `check` uses its own worker even with a supplied executor.
 - `on_state(state)`, optional, is called on each change to `ok`, `offline` or `updating`, so a screen can
   say "cannot reach the mailbox". `Revoked` and `InUse` still end the loop. `AsyncMailbox` calls it on the loop.
 - Ending `messages()` early (break, or cancelling the task that iterates it) stops the receive thread, like

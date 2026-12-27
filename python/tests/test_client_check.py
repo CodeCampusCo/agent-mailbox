@@ -222,6 +222,25 @@ class CheckTests(FakeCase):
 
         self.assertEqual(asyncio.run(receive()), [None, "sensitive"])
 
+    def test_unusable_message_check_on_read_and_wait(self):
+        sender = self.box()
+        receiver = self.box("one@owner")
+
+        async def receive():
+            async with amc.AsyncMailbox(receiver.credentials, timing=FAST) as box:
+                async with contextlib.aclosing(box.messages("test")) as inbox:
+                    return await asyncio.wait_for(anext(inbox), 2)
+
+        for label in ("", 7):
+            self.fake.send_check = (label, "fixture-check")
+            sent = sender.send("one", "Unusable label")
+            with self.subTest(label=label, endpoint="read"):
+                message, = receiver.read()["messages"]
+                self.assertIsNone(message.check)
+            with self.subTest(label=label, endpoint="wait"):
+                self.assertIsNone(asyncio.run(receive()).check)
+            receiver.ack(sent["id"])
+
     def test_send_check_fields(self):
         box = self.box()
         off = box.send("one", "Unlabelled")
@@ -233,6 +252,15 @@ class CheckTests(FakeCase):
         self.assertEqual(on["recipients"][0]["address"], "one@owner")
         self.fake.send_check = ("outside", "another-check")
         self.assertEqual(box.send("one", "Labelled", "test-send"), on)
+
+    def test_unusable_send_check_is_none(self):
+        box = self.box()
+        for label in ("", 7):
+            with self.subTest(label=label):
+                self.fake.send_check = (label, "fixture-check")
+                result = box.send("one", "Unusable label")
+                self.assertIsNone(result["check"])
+                self.assertEqual(result["check_id"], "fixture-check")
 
     def test_slow_async_check_is_independent(self):
         creds = self.creds()

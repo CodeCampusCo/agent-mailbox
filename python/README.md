@@ -5,7 +5,7 @@ anything that is not one of the CLI plugins. It logs in once with a code from th
 page, then sends, lists, receives and acks mail on its own.
 
 - Python 3.11 or later, standard library only, no dependencies.
-- One module, `agent_mailbox_client.py`, version `0.1.0.dev8`.
+- One module, `agent_mailbox_client.py`, version `0.1.0.dev9`.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
@@ -71,8 +71,8 @@ your own `client_id` and keep it across restarts if a send must survive a crash.
 Use `send(..., urgency="urgent", re=message.id)` to request priority and identify the
 message you are answering. Both keywords are optional. Read and receive expose
 `message.urgency` (defaults to `"normal"`), `message.re` (a message ID or `None`) and
-`message.check` (a provisional label or `None`). Send returns `check` and `check_id`,
-with `None` for each absent field.
+`message.check` (a provisional label or `None`). Send returns `check` as a non-empty
+string or `None`, and defaults an absent `check_id` to `None`.
 `box.check(to, text, re=None, timeout=None)` checks a draft once without sending or queuing
 it. It returns a frozen `CheckResult(check, check_id)` with both fields `None` if switched off.
 Network failures and timeouts raise `Offline`. Older servers can raise `Unsupported` for
@@ -175,13 +175,15 @@ Ack promptly.
 ## asyncio
 
 `AsyncMailbox` offers the same calls as coroutines. It never uses the event loop's default
-executor. It uses separate worker threads for `ack`, for storing handed-on ids and confirming
-withdrawals, and for other calls such as `send`, `list`, `read` and `resend_outbox`. A held
-`ack` can run while the iterator handles later withdrawals and delivers later messages.
-Hand-offs queue behind withdrawal confirmations on their shared worker, so a stalled confirmation
-can still delay later mail. Calls on the same thread run one at a time, in order. If you pass an
-`executor`, those calls run there instead. `await box.check(...)` runs independently of send,
-ack and receive, even with a supplied executor. In-flight checks, like login requests, can be
+executor. By default, it uses separate workers for public `ack` calls, for withdrawal confirmations
+(including their internal ack), and for other calls such as `send`, `list`, `read` and `resend_outbox`.
+With `state_dir` set, handed-on ids are stored on the withdrawal confirmation worker, so a stalled
+confirmation can delay that work. Without `state_dir`, handoff bookkeeping runs on the event loop.
+If you pass an `executor`, it takes the place of the three workers. The iterator can handle later
+withdrawals and deliver later messages during a held public `ack` with the owned workers or an
+executor with enough available threads. With a single-thread executor, calls submitted to it queue
+behind each other. Each `await box.check(...)` uses its own worker,
+even with a supplied executor. In-flight checks, like login requests, can be
 cut short at interpreter exit. For the mailbox's other daemon workers, interpreter exit waits
 for pending calls while the mailbox is open. The receive thread
 hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
