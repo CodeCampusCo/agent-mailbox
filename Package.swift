@@ -12,15 +12,22 @@ let package = Package(
     products: [
         .library(name: "AgentMailboxClient", targets: ["AgentMailboxClient"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
+    ],
     targets: [
         .target(
             name: "AgentMailboxClient",
+            dependencies: [.product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux]))],
             path: "swift/Sources/AgentMailboxClient",
             swiftSettings: strict
         ),
         .testTarget(
             name: "AgentMailboxClientTests",
-            dependencies: ["AgentMailboxClient"],
+            dependencies: [
+                "AgentMailboxClient",
+                .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux])),
+            ],
             path: "swift/Tests/AgentMailboxClientTests",
             swiftSettings: strict
         ),

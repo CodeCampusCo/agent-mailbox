@@ -93,7 +93,7 @@ enum LoopSignal: Error {
 /// a new process hands on again everything not acked, with `seenBefore` true.
 public final class Mailbox: Sendable {
     /// The client's version.
-    public static let version = "0.3.0"
+    public static let version = "0.4.0"
 
     public let credentials: Credentials
     public let kind: String
@@ -146,12 +146,12 @@ public final class Mailbox: Sendable {
     }
 
     func call(_ method: String, _ route: String, body: [String: Any]? = nil, query: [URLQueryItem] = [],
-              timeout: Double? = nil, track: Tracker? = nil) async throws -> [String: Any] {
+              timeout: Double? = nil, track: Tracker? = nil, secrets: [String] = []) async throws -> [String: Any] {
         try checkOpen()
         let data = try body.map(jsonBody)
         try await hooks.before?(route)
         let request = Request(method: method, route: route, token: credentials.token, body: data, query: query,
-                              timeout: timeout ?? timing.requestTimeout, secrets: [credentials.token])
+                              timeout: timeout ?? timing.requestTimeout, secrets: [credentials.token] + secrets)
         let result: [String: Any]
         do {
             result = try await transport.call(request, track: track)
@@ -195,18 +195,21 @@ public final class Mailbox: Sendable {
     /// Sends with optional urgency and the ID of the message this answers.
     public func send(to recipients: [String], text: String, clientID: String? = nil,
                      urgency: Urgency? = nil, re: String? = nil) async throws -> SendResult {
+        try await send(to: recipients, text: text, clientID: clientID, urgency: urgency, re: re, confirmation: nil)
+    }
+
+    /// Repeats the original send with its confirmation and the same client ID.
+    public func send(to recipients: [String], text: String, clientID: String? = nil,
+                     urgency: Urgency? = nil, re: String? = nil,
+                     confirmation: SendConfirmation?) async throws -> SendResult {
         try validateDraft(to: recipients, text: text, action: "send")
+        if confirmation != nil && clientID == nil {
+            throw MailboxError(.invalid, "a confirmed send requires the original clientID")
+        }
         let clientID = clientID ?? UUID().uuidString.lowercased()
-        if clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || clientID.utf16.count > 256 {
-            throw MailboxError(.invalid, "clientID must be nonblank and at most 256 UTF-16 code units")
-        }
-        if let urgency, urgency != .normal && urgency != .urgent {
-            throw MailboxError(.invalid, "urgency must be urgent or normal")
-        }
-        if let re, !isMessageID(re) {
-            throw MailboxError(.invalid, "Invalid message id")
-        }
+        try validateSendFields(clientID: clientID, urgency: urgency, re: re)
         var body: [String: Any] = ["to": recipients, "text": text, "client_id": clientID]
+        body["confirmation"] = confirmation?.json
         body["urgency"] = urgency?.rawValue
         body["re"] = re
         do {
@@ -214,7 +217,8 @@ public final class Mailbox: Sendable {
                 if urgency != nil || re != nil {
                     try await requireFeatures()
                 }
-                let answer = try await call("POST", "send", body: body)
+                let answer = try await call("POST", "send", body: body,
+                                            secrets: confirmation.map { [$0.signature] } ?? [])
                 guard let id = answer["id"] as? String, let recipients = answer["recipients"] as? [Any] else {
                     throw MailboxError(.offline, "could not read the mailbox server's answer to a send")
                 }
@@ -225,6 +229,9 @@ public final class Mailbox: Sendable {
             }
             log(.info, "sent \(result.id)")
             return result
+        } catch var error as ConfirmationError {
+            error.clientID = clientID
+            throw error
         } catch var error as MailboxError {
             error.clientID = clientID
             throw error
@@ -250,22 +257,6 @@ public final class Mailbox: Sendable {
             throw MailboxError.unreadable
         }
         return CheckResult(check: check, checkID: checkID)
-    }
-
-    private func validateDraft(to recipients: [String], text: String, action: String) throws {
-        if !(1...maxRecipients).contains(recipients.count) {
-            throw MailboxError(.invalid, "\(action) to 1 to \(maxRecipients) addresses")
-        }
-        for address in recipients
-        where address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || address.filter({ $0 == "@" }).count > 1 {
-            throw MailboxError(.invalid, "each recipient is a name or name@handle")
-        }
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            throw MailboxError(.invalid, "the text must be nonblank")
-        }
-        if text.utf8.count > maxTextBytes {
-            throw MailboxError(.invalid, "the text is over \(maxTextBytes) UTF-8 bytes")
-        }
     }
 
     /// `GET /api/list`: the caller and their owner's other agents, and the caller's unread count.
@@ -409,4 +400,33 @@ func ackChunks(_ ids: [String]) -> [[String]] {
     }
     chunks.append(chunk)
     return chunks
+}
+
+func validateDraft(to recipients: [String], text: String, action: String) throws {
+    if !(1...maxRecipients).contains(recipients.count) {
+        throw MailboxError(.invalid, "\(action) to 1 to \(maxRecipients) addresses")
+    }
+    for address in recipients
+    where address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || address.filter({ $0 == "@" }).count > 1 {
+        throw MailboxError(.invalid, "each recipient is a name or name@handle")
+    }
+    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        throw MailboxError(.invalid, "the text must be nonblank")
+    }
+    if text.utf8.count > maxTextBytes {
+        throw MailboxError(.invalid, "the text is over \(maxTextBytes) UTF-8 bytes")
+    }
+}
+
+
+func validateSendFields(clientID: String, urgency: Urgency?, re: String?) throws {
+    if clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || clientID.utf16.count > 256 {
+        throw MailboxError(.invalid, "clientID must be nonblank and at most 256 UTF-16 code units")
+    }
+    if let urgency, urgency != .normal && urgency != .urgent {
+        throw MailboxError(.invalid, "urgency must be urgent or normal")
+    }
+    if let re, !isMessageID(re) {
+        throw MailboxError(.invalid, "Invalid message id")
+    }
 }
