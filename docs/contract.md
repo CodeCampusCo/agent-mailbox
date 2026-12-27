@@ -261,7 +261,10 @@ All values are lowercase hex. Any other shape gives 400 `invalid` `"Invalid conf
   examined.
 - A challenge that is unknown, expired, or was issued for another sender or request: the send is
   handled as unsigned, so the answer is a fresh 428 or, if the content is now ordinary,
-  acceptance.
+  acceptance. A client may sign that fresh challenge for the byte-identical message once, on
+  the same act by the person; after that it asks again (see client-behaviour.md). A served
+  challenge has at least 30 s left when it is sent, so a client without a synced clock can
+  time from receipt with its own monotonic clock.
 - `key_id` not an active key of the sender while another key is active: 403 `key_inactive`. No
   active key at all: 428 `no_key`.
 - Signature does not verify: 403 `bad_signature`. The challenge stays live.
