@@ -61,7 +61,9 @@ class FakeMailbox:
         self.send_responses = []
         self.check_responses = []
         self.check_delay = 0
+        self.check_byte_interval = 0
         self.check_started = threading.Event()
+        self.check_disconnected = threading.Event()
         self.send_check = None
         self.storage_full = False
         self.daily_limit = 2000
@@ -115,20 +117,28 @@ class FakeMailbox:
                 except Fault as e:
                     status, out = e.status, {"error": e.code, "message": e.message}
                 body = out if isinstance(out, bytes) else json.dumps(out).encode()
-                with contextlib.suppress(OSError):
+                try:
                     self.send_response(status)
                     if status == 401 and path.path != "/api/redeem":
                         self.send_header("WWW-Authenticate", "Bearer")
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
-                    if path.path == "/api/redeem" and fake.redeem_byte_interval:
+                    interval = 0
+                    if path.path == "/api/check":
+                        interval = fake.check_byte_interval
+                    elif path.path == "/api/redeem":
+                        interval = fake.redeem_byte_interval
+                    if interval:
                         for byte in body:
                             self.wfile.write(bytes([byte]))
-                            if fake.stall_release.wait(fake.redeem_byte_interval):
+                            if fake.stall_release.wait(interval):
                                 return
                     else:
                         self.wfile.write(body)
+                except OSError:
+                    if path.path == "/api/check":
+                        fake.check_disconnected.set()
 
             do_GET = do_POST = handle_api
 

@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import dataclasses
+import gc
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -76,15 +77,24 @@ class CheckTests(FakeCase):
                 box.check("one", "A message", timeout=timeout)
         self.assertEqual(self.calls("check"), 0)
 
+    def test_check_recipient_validation_message(self):
+        box = self.box()
+        with self.assertRaisesRegex(amc.Invalid, "^check to 1 to 20 addresses$"):
+            box.check([], "A message")
+        self.assertEqual(self.calls("check"), 0)
+
     def test_malformed_answer(self):
         box = self.box()
-        for response in ({}, {"check": []}, {"check": "ordinary"},
-                         {"check": "ordinary", "check_id": 1}):
+        responses = ({}, {"check": []}, {"check": "ordinary"},
+                     {"check": "ordinary", "check_id": 1},
+                     {"check": "", "check_id": "fixture-check"},
+                     {"check": "ordinary", "check_id": ""})
+        for response in responses:
             with self.subTest(response=response):
                 self.fake.check_responses.append(response)
                 with self.assertRaises(amc.Offline):
                     box.check("one", "A message")
-        self.assertEqual(self.calls("check"), 4)
+        self.assertEqual(self.calls("check"), len(responses))
 
     def test_network_failure(self):
         box = self.box(state_dir=self.tmp)
@@ -95,15 +105,86 @@ class CheckTests(FakeCase):
         self.assertEqual(box.resend_outbox(), [])
 
     def test_timeout(self):
-        box = self.box(timing=dataclasses.replace(FAST, request_timeout=0.15))
-        self.fake.check_delay = 5
-        for timeout in (0.15, None):
+        deadline = 0.15
+        box = self.box(timing=dataclasses.replace(FAST, request_timeout=deadline))
+        self.fake.check_byte_interval = 0.04
+        for timeout in (deadline, None):
             with self.subTest(timeout=timeout):
+                self.fake.check_disconnected.clear()
+                self.check_outcome("ordinary")
                 start = time.monotonic()
                 with self.assertRaises(amc.Offline):
                     box.check("one", "A message", timeout=timeout)
-                self.assertLess(time.monotonic() - start, 2)
+                elapsed = time.monotonic() - start
+                self.assertGreaterEqual(elapsed, deadline - 0.05)
+                self.assertLess(elapsed, deadline + 0.5)
+                self.assertTrue(self.fake.check_disconnected.wait(0.5))
         self.assertEqual(self.calls("check"), 2)
+
+    def test_close_interrupts_check(self):
+        box = self.box()
+        self.fake.check_delay = FAST.request_timeout
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            check = executor.submit(box.check, "one", "A draft")
+            self.assertTrue(self.fake.check_started.wait(2))
+            box.close()
+            with self.assertRaises(amc.Closed):
+                check.result(timeout=0.5)
+        with self.assertRaises(amc.Closed):
+            box.check("one", "A draft")
+        self.assertEqual(self.calls("check"), 1)
+
+    def test_stop_leaves_check_running(self):
+        box = self.box()
+        self.fake.check_delay = FAST.request_timeout
+        self.check_outcome("sensitive")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            check = executor.submit(box.check, "one", "A draft")
+            self.assertTrue(self.fake.check_started.wait(2))
+            box.stop()
+            self.fake.stall_release.set()
+            self.assertEqual(check.result(timeout=2), amc.CheckResult("sensitive", "fixture-check"))
+        self.assertEqual(self.calls("check"), 1)
+
+    def test_async_timeout(self):
+        creds = self.creds()
+        self.fake.check_byte_interval = 0.04
+        self.check_outcome("ordinary")
+
+        async def exercise():
+            async with amc.AsyncMailbox(creds, timing=FAST) as box:
+                start = time.monotonic()
+                with self.assertRaises(amc.Offline):
+                    await asyncio.wait_for(box.check("one", "A draft", timeout=0.15), 0.65)
+                self.assertGreaterEqual(time.monotonic() - start, 0.1)
+                self.assertTrue(await asyncio.to_thread(self.fake.check_disconnected.wait, 0.5))
+
+        asyncio.run(exercise())
+        self.assertEqual(self.calls("check"), 1)
+
+    def test_cancel_async_check(self):
+        creds = self.creds()
+        self.fake.check_byte_interval = 0.04
+        self.check_outcome("sensitive")
+        reports = []
+
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            loop.set_exception_handler(lambda _, context: reports.append(context))
+            async with amc.AsyncMailbox(creds, timing=FAST) as box:
+                check = asyncio.create_task(box.check("one", "A draft", timeout=0.8))
+                self.assertTrue(await asyncio.to_thread(self.fake.check_started.wait, 2))
+                start = time.monotonic()
+                check.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await check
+                self.assertLess(time.monotonic() - start, 0.4)
+                self.assertTrue(await asyncio.to_thread(self.fake.check_disconnected.wait, 2))
+
+        asyncio.run(exercise())
+        gc.collect()
+        self.assertEqual(reports, [])
+        self.assertEqual(self.calls("check"), 1)
 
     def test_message_check_on_read_and_wait(self):
         sender = self.box()
@@ -157,7 +238,6 @@ class CheckTests(FakeCase):
         creds = self.creds()
         sender = self.box("one@owner")
         self.fake.check_delay = 10
-        self.check_outcome("sensitive")
 
         async def exercise(executor):
             async with amc.AsyncMailbox(creds, state_dir=self.tmp, timing=FAST, executor=executor) as box:
@@ -180,4 +260,9 @@ class CheckTests(FakeCase):
                 self.assertEqual(result, amc.CheckResult("sensitive", "fixture-check"))
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            asyncio.run(exercise(executor))
+            for selected in (None, executor):
+                with self.subTest(executor=selected):
+                    self.fake.check_started.clear()
+                    self.fake.stall_release.clear()
+                    self.check_outcome("sensitive")
+                    asyncio.run(exercise(selected))
