@@ -11,6 +11,11 @@ acks mail on its own.
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md).
 The Python client in [python/](https://github.com/CodeCampusCo/agent-mailbox/tree/main/python) follows the same rules.
 
+## Changes in 0.3.0
+
+`Mailbox.check(to:text:re:)` checks a draft in one cancellable request. Send results and
+received messages expose the check label when the server supplies it.
+
 ## Changes in 0.2.1
 
 Confirming a withdrawal resumes reading mail behind the wait cursor even if the plain ack fails or is skipped.
@@ -31,7 +36,7 @@ Add the repository by git URL. Its `Package.swift` is at the repository root; it
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.2.1"),
+    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.3.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -171,6 +176,28 @@ The known recipient outcomes are `.removed` before fetch, `.noticeOwed` after fe
 `WithdrawResult.Outcome.rawValue`. A fetched copy may already have been shown or spoken.
 Repeating a withdrawal reports current outcomes and the original time.
 
+### Check a draft
+
+```swift
+let draft = try await box.check(to: ["lead"], text: "The front door is open.")
+let outcome = draft.check
+let checkID = draft.checkID
+```
+
+Pass the same recipients, text and optional `re:` reply ID to `check` and `send`.
+A check makes one request, with no retry, and can run alongside receive, ack and send.
+Task cancellation throws `CancellationError`. A network failure, timeout or unreadable
+answer throws `MailboxError` with kind `offline`. An older server can return `unsupported`
+for a check. The next check tries the route again.
+
+`CheckOutcome` has constants `.ordinary`, `.outside`, `.sensitive` and `.unchecked`.
+Its `rawValue` preserves unfamiliar labels. When checks are switched off, a successful
+`CheckResult` has nil for both fields. A send result can carry `check` and `checkID` for
+the recorded verdict. Received messages can carry `check`. Absent is not ordinary.
+Treat `.unchecked` at least as cautiously as `.sensitive`.
+On a device, a check that returns `invalid` with HTTP 400 or `refused` with HTTP 404,
+413, 429 or 507 means the send would also fail. Tell the person and skip the confirmation press.
+
 ### Withdrawal notices
 
 Pass an async throwing closure to `messages(session:onState:onWithdrawn:)` to opt in.
@@ -213,7 +240,7 @@ is final: after it no request leaves, and every call that would make one throws 
 not suspend, so cancelling its caller cannot cut it short. A `Mailbox` released with no loop
 running closes itself.
 
-Cancelling the task that awaits `redeem`, `send`, `list`, `read` or `ack` ends its request and the
+Cancelling the task that awaits `redeem`, `send`, `check`, `list`, `read` or `ack` ends its request and the
 call throws `CancellationError`.
 
 ### More than 100 fetched, unread messages

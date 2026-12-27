@@ -93,7 +93,7 @@ enum LoopSignal: Error {
 /// a new process hands on again everything not acked, with `seenBefore` true.
 public final class Mailbox: Sendable {
     /// The client's version.
-    public static let version = "0.2.1"
+    public static let version = "0.3.0"
 
     public let credentials: Credentials
     public let kind: String
@@ -195,19 +195,7 @@ public final class Mailbox: Sendable {
     /// Sends with optional urgency and the ID of the message this answers.
     public func send(to recipients: [String], text: String, clientID: String? = nil,
                      urgency: Urgency? = nil, re: String? = nil) async throws -> SendResult {
-        if !(1...maxRecipients).contains(recipients.count) {
-            throw MailboxError(.invalid, "send to 1 to \(maxRecipients) addresses")
-        }
-        for address in recipients
-        where address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || address.filter({ $0 == "@" }).count > 1 {
-            throw MailboxError(.invalid, "each recipient is a name or name@handle")
-        }
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            throw MailboxError(.invalid, "the text must be nonblank")
-        }
-        if text.utf8.count > maxTextBytes {
-            throw MailboxError(.invalid, "the text is over \(maxTextBytes) UTF-8 bytes")
-        }
+        try validateDraft(to: recipients, text: text, action: "send")
         let clientID = clientID ?? UUID().uuidString.lowercased()
         if clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || clientID.utf16.count > 256 {
             throw MailboxError(.invalid, "clientID must be nonblank and at most 256 UTF-16 code units")
@@ -230,13 +218,53 @@ public final class Mailbox: Sendable {
                 guard let id = answer["id"] as? String, let recipients = answer["recipients"] as? [Any] else {
                     throw MailboxError(.offline, "could not read the mailbox server's answer to a send")
                 }
-                return SendResult(id: id, recipients: try recipients.map { try Presence(json: $0) })
+                let checkID = answer["check_id"] as? String
+                return SendResult(id: id, recipients: try recipients.map { try Presence(json: $0) },
+                                  check: CheckOutcome(json: answer["check"]),
+                                  checkID: checkID.flatMap { $0.isEmpty ? nil : $0 })
             }
             log(.info, "sent \(result.id)")
             return result
         } catch var error as MailboxError {
             error.clientID = clientID
             throw error
+        }
+    }
+
+    /// Checks a draft once. This request can be cancelled and has no effect on delivery.
+    public func check(to: [String], text: String, re: String? = nil) async throws -> CheckResult {
+        try Task.checkCancellation()
+        try validateDraft(to: to, text: text, action: "check")
+        if let re, !isMessageID(re) {
+            throw MailboxError(.invalid, "Invalid message id")
+        }
+        var body: [String: Any] = ["to": to, "text": text]
+        body["re"] = re
+        let answer = try await call("POST", "check", body: body)
+        try Task.checkCancellation()
+        if answer["check"] is NSNull {
+            return CheckResult(check: nil, checkID: nil)
+        }
+        guard let check = CheckOutcome(json: answer["check"]),
+              let checkID = answer["check_id"] as? String, !checkID.isEmpty else {
+            throw MailboxError.unreadable
+        }
+        return CheckResult(check: check, checkID: checkID)
+    }
+
+    private func validateDraft(to recipients: [String], text: String, action: String) throws {
+        if !(1...maxRecipients).contains(recipients.count) {
+            throw MailboxError(.invalid, "\(action) to 1 to \(maxRecipients) addresses")
+        }
+        for address in recipients
+        where address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || address.filter({ $0 == "@" }).count > 1 {
+            throw MailboxError(.invalid, "each recipient is a name or name@handle")
+        }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw MailboxError(.invalid, "the text must be nonblank")
+        }
+        if text.utf8.count > maxTextBytes {
+            throw MailboxError(.invalid, "the text is over \(maxTextBytes) UTF-8 bytes")
         }
     }
 

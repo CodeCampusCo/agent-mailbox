@@ -19,6 +19,9 @@ final class PublicNameTests: XCTestCase {
         let _: AgentMailboxClient.Credentials.Type = AgentMailboxClient.Credentials.self
         let _: AgentMailboxClient.ConnectionState.Type = AgentMailboxClient.ConnectionState.self
         let _: AgentMailboxClient.Urgency.Type = AgentMailboxClient.Urgency.self
+        let _: AgentMailboxClient.CheckOutcome.Type = AgentMailboxClient.CheckOutcome.self
+        let _: AgentMailboxClient.CheckResult.Type = AgentMailboxClient.CheckResult.self
+        let _: AgentMailboxClient.SendResult.Type = AgentMailboxClient.SendResult.self
         let _: AgentMailboxClient.WithdrawResult.Type = AgentMailboxClient.WithdrawResult.self
         let _: AgentMailboxClient.WithdrawResult.Recipient.Type = AgentMailboxClient.WithdrawResult.Recipient.self
         let _: AgentMailboxClient.WithdrawResult.Outcome.Type = AgentMailboxClient.WithdrawResult.Outcome.self
@@ -46,6 +49,35 @@ final class PublicNameTests: XCTestCase {
     }
 
     func testVersion() {
-        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.2.1")
+        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.3.0")
+    }
+
+    func testCheckOutcomeUsesSingleStringCoding() throws {
+        let known: [AgentMailboxClient.CheckOutcome] = [.ordinary, .outside, .sensitive, .unchecked]
+        XCTAssertEqual(known.map(\.rawValue), ["ordinary", "outside", "sensitive", "unchecked"])
+        let outcome = AgentMailboxClient.CheckOutcome(rawValue: "future-label")
+        XCTAssertEqual(Set([outcome, .ordinary, .outside, .sensitive, .unchecked]).count, 5)
+        let encoded = try JSONEncoder().encode(outcome)
+        XCTAssertEqual(encoded, Data("\"future-label\"".utf8))
+        XCTAssertEqual(try JSONDecoder().decode(AgentMailboxClient.CheckOutcome.self, from: encoded), outcome)
+    }
+
+    func testExistingMessageInitializersDefaultToAbsentCheck() {
+        let basic = AgentMailboxClient.Message(id: "0000000000000001", sender: "one", senderName: nil,
+                                              to: ["two"], sentAt: "", text: "Message", seenBefore: false)
+        let extended = AgentMailboxClient.Message(id: basic.id, sender: basic.sender, senderName: nil,
+                                                 to: basic.to, sentAt: "", text: basic.text, seenBefore: false,
+                                                 urgency: .urgent, re: basic.id)
+        XCTAssertNil(basic.check)
+        XCTAssertNil(extended.check)
+        XCTAssertEqual(extended.urgency, .urgent)
+        XCTAssertEqual(extended.re, basic.id)
+    }
+
+    func testMessageInitializerAcceptsCheckOutcome() {
+        let message = AgentMailboxClient.Message(id: "0000000000000001", sender: "one", senderName: nil,
+                                                to: ["two"], sentAt: "", text: "Message", seenBefore: false,
+                                                urgency: .normal, check: .outside)
+        XCTAssertEqual(message.check, .outside)
     }
 }
