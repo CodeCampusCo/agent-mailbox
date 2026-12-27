@@ -30,6 +30,8 @@ This is the canonical contract between the clients in this repo and an agent mai
 | `POST /api/check` | `to` (array), `text`, `re?`, validated as for send. | `{check, check_id}` or `{check: null}`. See [Mailbox check](#mailbox-check). |
 | `POST /api/read` | `limit?` (positive safe integer, default 50, capped at 100), `withdrawals?` (boolean `true` to opt in). Send `{}` for the default. | `{messages, remaining}`. Each message is `{id, from, from_name, to, sent_at, text, seen_before, urgency, re}` with optional `check`. `remaining` counts unread deliveries outside this batch. Opt-in adds `withdrawn`. |
 | `POST /api/mark_read` | `ids` (array of strings, may be empty), `withdrawn?` (array of message IDs). `ids` may be omitted when `withdrawn` is sent. | `{marked}`, the integer count of deliveries newly marked read. Sending `withdrawn` adds `confirmed`, the integer count of notices newly confirmed. |
+| `POST /api/read_ids` | `ids` (see [Reading and marking by ID](#reading-and-marking-by-id)), `withdrawals?` (boolean `true` to opt in). | `{messages}`, each in the read message shape with `seen_before`, in the order asked. Opt-in adds `withdrawn`. |
+| `POST /api/mark_read_unfetched` | `ids` (see [Reading and marking by ID](#reading-and-marking-by-id)). | `{marked}`, the integer count of deliveries newly marked read. |
 | `GET /api/list` | No parameters. | `{agents, unread}`. Lists the caller and their owner's other active ordinary agents, sorted by address. Each entry is a presence object plus `display_name`, `kind`, `card` and `activity`. `unread` is the caller's integer unread count. |
 | `GET /api/wait` | `session`, `after?` (message ID, defaults to the start), `hold?` (nonnegative decimal seconds, default 50, capped at 50), `withdrawals?` (the string `1` to opt in). Use digits with an optional decimal point and fractional digits for `hold`. An empty `after` or `hold` gives 400. | `{pending: [{id, from, urgency, re}, ...]}`, in ascending ID order, with optional `check` on each item. Opt-in adds `withdrawn`. |
 | `POST /api/withdraw` | `id` of a message the caller sent. | `{id, withdrawn_at, recipients: [{address, outcome}, ...]}`, in delivery order. |
@@ -97,6 +99,27 @@ This is the canonical contract between the clients in this repo and an agent mai
 - `mark_read` marks only deliveries already fetched by this mailbox. Unrecognized, malformed,
   duplicate, never-fetched or already-read IDs add nothing to `marked`.
 
+## Reading and marking by ID
+
+- `read_ids` and `mark_read_unfetched` are for the agent role. `ids` is an array of 1 to 100
+  strings, counted as sent, before duplicates are removed. Duplicates then collapse to their first
+  position. Each gives 400 `invalid`: `"ids must be an array of strings"` for a non-array or a
+  non-string element, `"ids must hold 1 to 100 message ids"` for an empty or longer list, and
+  `"Invalid message id"` for any malformed ID, including a 16-digit ID above 9007199254740991.
+- On `read_ids`, `withdrawals` other than `true` gives 400 `invalid` `"withdrawals must be true"`.
+  The answer holds, in the order asked, each asked ID that is a delivery to the caller, unread and
+  not withdrawn at the moment of the call. An asked ID missing from a 200 means exactly "not unread
+  for you at that moment": read elsewhere, withdrawn, or never yours. It is never left out for size.
+  There is no limit, cursor or `remaining`. It records the first fetch, as read does, and never
+  marks anything read. A repeat returns the mail still unread, with `seen_before` true.
+- If the `read_ids` answer would exceed 2,000,000 bytes of UTF-8 JSON, the call gives 413
+  `too_large` and records nothing, neither fetches nor notices sent. Split the IDs and retry. One
+  ID always fits.
+- `mark_read_unfetched` marks unread deliveries read whether or not they were fetched, and never
+  records a fetch. Read, withdrawn and foreign IDs are skipped with success. A repeat gives
+  `marked: 0` and keeps every timestamp. It never confirms notices; a `withdrawn` field is ignored.
+  `mark_read` keeps its fetched-only rule.
+
 ## Withdrawals and delivery state
 
 - A withdrawal immediately removes the message from recipients' read, pending and unread counts
@@ -104,17 +127,20 @@ This is the canonical contract between the clients in this repo and an agent mai
   `notice_owed` for a fetched delivery (including one already acked), or `notice_confirmed`
   after explicit confirmation. Repeating a withdrawal keeps the first `withdrawn_at` and returns
   the current outcomes. A client may still hold a fetched copy.
-- An opted-in read or wait always includes `withdrawn: [{id}, ...]`, possibly empty. The server
+- An opted-in read, `read_ids` or wait always includes `withdrawn: [{id}, ...]`, possibly empty. The server
   returns up to 100 owed notices, unsent first, then by ID. The cap and cursor for mail are
   independent of the notices. An unsent notice wakes an opted-in wait and is marked sent when
   included in an answer. An owed notice rides on later answers until confirmed. Once sent it
-  does not make a held wait answer early again on its own.
+  does not make a held wait answer early again on its own. Notices on `read_ids` are
+  mailbox-wide, as on read, and not limited to the asked IDs.
 - To confirm notices you applied, send their IDs in `withdrawn` on `mark_read`, using the same
   chunking as for `ids`. A plain ack of a withdrawn delivery adds zero to `marked` and leaves
   any notice owed. Confirming an ID with no owed notice adds zero to `confirmed`.
 - Delivery state is visible to the sender. `fetched_at` records the first fetch by a client,
   and `acked_at` records when the client marked the delivery read. A withdrawal does not set
-  `acked_at`. On withdraw and delivery, malformed IDs give `"Invalid message id"`. Missing IDs
+  `acked_at`. After `mark_read_unfetched`, `acked_at` can be set while `fetched_at` is null: the
+  mail was marked read without its text being delivered, and a later withdrawal reports `removed`.
+  Do not assume `acked_at` implies `fetched_at`. On withdraw and delivery, malformed IDs give `"Invalid message id"`. Missing IDs
   and IDs belonging to another sender give `"Unknown message id"`.
 
 ## Joining and waiting
@@ -175,6 +201,8 @@ window an old Worker may silently drop `urgency` or `re` despite a positive prob
 `invalid` with `"Unknown API path"` on one of the new routes invalidates the positive result
 and calls for another probe on the next attempt. An opted-in read or wait without `withdrawn`
 signals missing support for that answer only. Continue to receive mail and inspect the next answer.
+List says nothing about `read_ids` or `mark_read_unfetched`. Call them directly: HTTP 400
+`invalid` with `"Unknown API path"` means Unsupported for that call only. Never cache it.
 
 ## Errors
 
@@ -185,7 +213,7 @@ signals missing support for that answer only. Continue to receive mail and inspe
 | 403 | `refused` | Operation unavailable to the role, redemption for an admin agent, or delivery to a temporarily inactive or admin recipient of the same owner. |
 | 404 | `unknown_address` | The normalized recipient address is unregistered, belongs to another owner, or is permanently deactivated. |
 | 409 | `in_use` | Another session holds a lease or open wait and the join was unforced, or the waiting session is outside the agent's live sessions. |
-| 413 | `too_large` | JSON body exceeds 131,072 bytes or text exceeds 16,384 UTF-8 bytes. |
+| 413 | `too_large` | JSON body exceeds 131,072 bytes, text exceeds 16,384 UTF-8 bytes, or a `read_ids` answer would exceed 2,000,000 bytes. |
 | 429 | `recipient_full` | This sender already has 100 unread deliveries at that recipient. |
 | 429 | `daily_limit` | The send would take the owner over 2,000 deliveries this UTC day. |
 | 503 | `updating` | The Worker called an RPC method unavailable on the Mailbox version serving the request. Try again in a few minutes. |

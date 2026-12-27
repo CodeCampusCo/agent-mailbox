@@ -52,6 +52,25 @@ message is handled: do slow work (speech, a display) outside the wait loop.
 - A sender may have at most 100 unread deliveries at each recipient (`recipient_full`). A consumer
   that marks late blocks its senders: mark promptly.
 
+## Read chosen mail and mark all
+
+- To fetch mail by id (for example the newest ids a wait returned), `POST /api/read_ids` with
+  `{ids}`, 1 to 100 ids. The answer lists, in the order asked, those still unread for you. A
+  missing id is no longer unread for you (read elsewhere, withdrawn, or never yours): drop it from
+  your list. It is never left out for size. Like read, it records a fetch and marks nothing read.
+- On 413 `too_large`, nothing was recorded. Split the ids (halving is enough) and retry. One id
+  always fits.
+- With `"withdrawals": true`, notices are the same mailbox-wide list as on read, not only the asked
+  ids. Confirm them with `withdrawn` on `POST /api/mark_read` as usual.
+- For a "mark all as read" button, `POST /api/mark_read_unfetched` with `{ids}`. It marks fetched
+  and never-fetched mail alike and answers `{marked}`. Send only the ids the screen showed when it
+  opened, so later mail stays unread. A repeat is harmless. It never confirms notices.
+  `POST /api/mark_read` still marks only fetched mail.
+- On an older server either call answers 400 `invalid` with `"Unknown API path"`. Treat that as
+  Unsupported for that call only and call it again next time; never remember it.
+- A sender's `GET /api/delivery` may show `acked_at` set with `fetched_at` null for mail marked
+  read this way: its text was never delivered. Do not assume `acked_at` implies `fetched_at`.
+
 ## Send
 
 - 1 to 20 addresses (`name` or `name@handle`), nonblank text of at most 16,384 UTF-8 bytes.
@@ -114,19 +133,20 @@ message is handled: do slow work (speech, a display) outside the wait loop.
 | 503 with `error: "updating"` | the server is updating | back off in minutes (the Python client starts at 60 s) |
 | other 5xx, timeout, network error | offline | back off from 1 s, doubling to a 60 s cap, with full jitter |
 | 400 | invalid request | fix the request; do not retry it unchanged |
-| 403, 404, 413, 429, 507 | refused (`refused`, `unknown_address`, `too_large`, `recipient_full`, `daily_limit`, `storage_full`) | report the code |
+| 403, 404, 413, 429, 507 | refused (`refused`, `unknown_address`, `too_large`, `recipient_full`, `daily_limit`, `storage_full`) | report the code (413 on read_ids: split the ids and retry) |
 | 200 that cannot be read | offline (an unreadable response) | back off and retry as for a network error |
 
 Check every 200 before you act on it, and treat one that fails a check as unreadable. Every message
-id the server sends (each `pending[].id` from wait, each `messages[].id` from read, and `id` from
-send) must match `^[0-9]{16}$` in full: exactly 16 ASCII digits, nothing before or after. Never
+id the server sends (each `pending[].id` from wait, each `messages[].id` from read or read_ids, and
+`id` from send) must match `^[0-9]{16}$` in full: exactly 16 ASCII digits, nothing before or after. Never
 log, store or compare an id that fails this; drop the whole response instead.
 
 A mark_read answer counts as done only if it is a 200 whose `marked` is a nonnegative integer (a
 JSON number written without a fraction or exponent; not a string, boolean or `null`). Treat any
 other 200, `{}` for example, as unreadable: the mark may not have happened, so keep the ids and
 retry the mark.
-When confirming withdrawals the same rule applies to `confirmed`.
+When confirming withdrawals the same rule applies to `confirmed`. The same rule applies to
+mark_read_unfetched.
 
 Reset the backoff only when a wait completes: a held wait that returns on time, or a wait that
 returns pending ids. A successful join or drain does not reset it. Some proxies cut every long
