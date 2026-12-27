@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev7"
+__version__ = "0.1.0.dev8"
 
 import argparse
 import asyncio
@@ -36,7 +36,7 @@ from functools import partial
 from urllib.parse import urlencode, urlsplit
 
 __all__ = [
-    "AsyncMailbox", "Closed", "Credentials", "InUse", "Invalid", "Mailbox", "MailboxError", "Message",
+    "AsyncMailbox", "CheckResult", "Closed", "Credentials", "InUse", "Invalid", "Mailbox", "MailboxError", "Message",
     "Offline", "Refused", "Revoked", "Timing", "Unreachable", "Unsupported", "Updating", "redeem",
 ]
 
@@ -313,7 +313,8 @@ def _error(status, result, route, secrets):
     if status >= 500 and status != 507:
         return Offline(f"the mailbox server failed (HTTP {status})", status=status, code=code)
     if status == 400:
-        if route in ("withdraw", "activity", "delivery") and code == "invalid" and message == "Unknown API path":
+        if (route in ("withdraw", "activity", "delivery", "check") and code == "invalid"
+                and message == "Unknown API path"):
             return Unsupported("the mailbox server does not recognize this feature", status=status, code=code)
         return Invalid(f"the mailbox server refused the request as invalid ({detail})", status=status, code=code)
     if 300 <= status < 400:
@@ -421,6 +422,7 @@ class Message:
     seen_before: bool = False
     urgency: str = "normal"
     re: str | None = None
+    check: str | None = None
 
     @classmethod
     def from_json(cls, item):
@@ -433,12 +435,21 @@ class Message:
                    item.get("sent_at") if isinstance(item.get("sent_at"), str) else "",
                    item["text"], item.get("seen_before") is True,
                    "urgent" if item.get("urgency") == "urgent" else "normal",
-                   item["re"] if _is_id(item.get("re")) else None)
+                   item["re"] if _is_id(item.get("re")) else None,
+                   item["check"] if isinstance(item.get("check"), str) else None)
 
     def to_json(self):
         return {"id": self.id, "from": self.sender, "from_name": self.sender_name, "to": list(self.to),
                 "sent_at": self.sent_at, "text": self.text, "seen_before": self.seen_before,
-                "urgency": self.urgency, "re": self.re}
+                "urgency": self.urgency, "re": self.re, "check": self.check}
+
+
+@dataclasses.dataclass(frozen=True)
+class CheckResult:
+    """The mailbox's provisional outcome and opaque id, or None for both when switched off."""
+
+    check: str | None
+    check_id: str | None
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -469,8 +480,26 @@ def redeem(url, code, kind, display_name=None, *, timeout=10):
     origin = server_origin(url)
     if timeout is None:
         timeout = 10
+
+    def request(transport_timeout, track):
+        return _Http(origin).call("POST", "redeem", body=body, timeout=transport_timeout,
+                                  secrets=(code.strip(),), track=track)
+
+    login_failed = "could not finish the login; if the code was used, ask the owner for a new code"
+    try:
+        result = _call_with_deadline("redeem", timeout, request)
+    except Offline as error:
+        raise Offline(login_failed, status=error.status, code=error.code) from None
+    token, address = result.get("token"), result.get("address")
+    if (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
+            or not isinstance(address, str) or "@" not in address):
+        raise Offline("could not read the mailbox server's login response; ask the owner for a new code")
+    return Credentials(origin, address, token)
+
+
+def _call_with_deadline(route, timeout, request, *, track_call=None):
     if type(timeout) not in (int, float) or not 0 < timeout <= sys.float_info.max:
-        raise Invalid("redeem timeout must be a finite number of seconds above 0")
+        raise Invalid(f"{route} timeout must be a finite number of seconds above 0")
     deadline = time.monotonic() + timeout
     lock = threading.Lock()
     connection = None
@@ -481,39 +510,30 @@ def redeem(url, code, kind, display_name=None, *, timeout=10):
         with lock:
             if stopped:
                 raise _Stopped
+            if track_call is not None:
+                track_call(conn)
             connection = conn
 
-    def request():
-        return _Http(origin).call("POST", "redeem", body=body, timeout=min(timeout, threading.TIMEOUT_MAX),
-                                  secrets=(code.strip(),), track=track)
-
     # A background worker lets the caller return even if DNS is still blocked.
-    worker = _Worker("agent-mailbox-redeem", finish_at_exit=False)
-    login_failed = "could not finish the login; if the code was used, ask the owner for a new code"
+    worker = _Worker(f"agent-mailbox-{route}", finish_at_exit=False)
     try:
-        future = worker.submit(request)
+        future = worker.submit(request, min(timeout, threading.TIMEOUT_MAX), track)
         while True:
             remaining = max(0, deadline - time.monotonic())
             try:
-                result = future.result(timeout=min(remaining, threading.TIMEOUT_MAX))
-                break
+                return future.result(timeout=min(remaining, threading.TIMEOUT_MAX))
             except TimeoutError:
                 if remaining <= threading.TIMEOUT_MAX:
                     raise
-    except Offline as error:
-        raise Offline(login_failed, status=error.status, code=error.code) from None
     except TimeoutError:
-        raise Offline(login_failed) from None
+        raise Offline("the mailbox request timed out") from None
     finally:
         with lock:
             stopped = True
             _shutdown(connection)
+            if track_call is not None:
+                track_call(None)
         worker.shutdown(wait=False, cancel_futures=True)
-    token, address = result.get("token"), result.get("address")
-    if (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
-            or not isinstance(address, str) or "@" not in address):
-        raise Offline("could not read the mailbox server's login response; ask the owner for a new code")
-    return Credentials(origin, address, token)
 
 
 # Local state
@@ -711,7 +731,7 @@ class Mailbox:
                     raise _Stopped
 
     def send(self, to, text, client_id=None, *, urgency=None, re=None):
-        """POST /api/send. Returns {id, recipients}. Retries Offline with the same client_id."""
+        """POST /api/send. Returns {id, recipients, check, check_id}. Retries Offline with the same client_id."""
         to = _recipients(to)
         _check_text(text)
         client_id = client_id if client_id is not None else str(uuid.uuid4())
@@ -731,6 +751,28 @@ class Mailbox:
             self._state.put(entry)
         return self._send(entry, fresh=True)
 
+    def check(self, to, text, re=None, timeout=None):
+        """POST /api/check once, without sending or queuing a message."""
+        body = {"to": _recipients(to), "text": text}
+        _check_text(text)
+        if re is not None:
+            if not _is_id(re):
+                raise Invalid("Invalid message id")
+            body["re"] = re
+        self._check_open()
+
+        def request(transport_timeout, track):
+            return self._call("POST", "check", body=body, timeout=transport_timeout, track=track)
+
+        timeout = self.timing.request_timeout if timeout is None else timeout
+        result = _call_with_deadline("check", timeout, request, track_call=self._tracker())
+        outcome, check_id = result.get("check", _UNSET), result.get("check_id")
+        if outcome is None:
+            return CheckResult(None, None)
+        if not isinstance(outcome, str) or not isinstance(check_id, str):
+            raise Offline("could not read the mailbox server's answer to a check")
+        return CheckResult(outcome, check_id)
+
     def _send(self, entry, stop=None, *, fresh=False):
         def attempt():
             if "urgency" in entry or "re" in entry:
@@ -738,6 +780,8 @@ class Mailbox:
             result = self._call("POST", "send", body=entry)
             if not _is_id(result.get("id")) or not isinstance(result.get("recipients"), list):
                 raise Offline("could not read the mailbox server's answer to a send")
+            result.setdefault("check", None)
+            result.setdefault("check_id", None)
             return result
 
         try:
@@ -1436,7 +1480,7 @@ class AsyncMailbox:
     """The same calls as coroutines. Never uses the event loop's default executor: send, list,
     read and resend_outbox run on one worker thread this object owns. A second worker handles ack,
     and a third stores handed-on ids and confirms withdrawals. With `executor`, all of them run
-    there instead."""
+    there instead. Each check runs independently on its own worker."""
 
     def __init__(self, credentials, state_dir=None, *, executor=None, **kwargs):
         if executor is not None and not isinstance(executor, Executor):
@@ -1457,6 +1501,13 @@ class AsyncMailbox:
 
     async def send(self, to, text, client_id=None, *, urgency=None, re=None):
         return await self._run(partial(self.mailbox.send, to, text, client_id, urgency=urgency, re=re))
+
+    async def check(self, to, text, re=None, timeout=None):
+        worker = _Worker("agent-mailbox-async-check", finish_at_exit=False)
+        try:
+            return await self._run(self.mailbox.check, to, text, re, timeout, executor=worker)
+        finally:
+            worker.shutdown(wait=False, cancel_futures=True)
 
     async def withdraw(self, id):
         return await self._run(self.mailbox.withdraw, id)
