@@ -732,7 +732,8 @@ class Mailbox:
                     raise _Stopped
 
     def send(self, to, text, client_id=None, *, urgency=None, re=None):
-        """POST /api/send. Returns {id, recipients, check, check_id}. Retries Offline with the same client_id."""
+        """POST /api/send. Returns {id, recipients, check, check_id}, with check set to None
+        unless it is a non-empty string. Retries Offline with the same client_id."""
         to = _recipients(to)
         _check_text(text)
         client_id = client_id if client_id is not None else str(uuid.uuid4())
@@ -785,7 +786,8 @@ class Mailbox:
             result = self._call("POST", "send", body=entry)
             if not _is_id(result.get("id")) or not isinstance(result.get("recipients"), list):
                 raise Offline("could not read the mailbox server's answer to a send")
-            result.setdefault("check", None)
+            check = result.get("check")
+            result["check"] = check if isinstance(check, str) and check else None
             result.setdefault("check_id", None)
             return result
 

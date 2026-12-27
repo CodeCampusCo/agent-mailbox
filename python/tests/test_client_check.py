@@ -253,6 +253,15 @@ class CheckTests(FakeCase):
         self.fake.send_check = ("outside", "another-check")
         self.assertEqual(box.send("one", "Labelled", "test-send"), on)
 
+    def test_unusable_send_check_is_none(self):
+        box = self.box()
+        for label in ("", 7):
+            with self.subTest(label=label):
+                self.fake.send_check = (label, "fixture-check")
+                result = box.send("one", "Unusable label")
+                self.assertIsNone(result["check"])
+                self.assertEqual(result["check_id"], "fixture-check")
+
     def test_slow_async_check_is_independent(self):
         creds = self.creds()
         sender = self.box("one@owner")

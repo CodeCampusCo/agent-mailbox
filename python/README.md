@@ -71,8 +71,8 @@ your own `client_id` and keep it across restarts if a send must survive a crash.
 Use `send(..., urgency="urgent", re=message.id)` to request priority and identify the
 message you are answering. Both keywords are optional. Read and receive expose
 `message.urgency` (defaults to `"normal"`), `message.re` (a message ID or `None`) and
-`message.check` (a provisional label or `None`). Send returns `check` and `check_id`,
-with `None` for each absent field.
+`message.check` (a provisional label or `None`). Send returns `check` as a non-empty
+string or `None`, and defaults an absent `check_id` to `None`.
 `box.check(to, text, re=None, timeout=None)` checks a draft once without sending or queuing
 it. It returns a frozen `CheckResult(check, check_id)` with both fields `None` if switched off.
 Network failures and timeouts raise `Offline`. Older servers can raise `Unsupported` for
