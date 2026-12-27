@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev8"
+__version__ = "0.1.0.dev9"
 
 import argparse
 import asyncio
@@ -430,13 +430,14 @@ class Message:
                 or not isinstance(item.get("text"), str)):
             raise Offline("could not read a message in the mailbox server's response")
         name = item.get("from_name")
+        check = item.get("check")
         return cls(item["id"], item["from"], name if isinstance(name, str) else None,
                    tuple(a for a in item["to"] if isinstance(a, str)) if isinstance(item.get("to"), list) else (),
                    item.get("sent_at") if isinstance(item.get("sent_at"), str) else "",
                    item["text"], item.get("seen_before") is True,
                    "urgent" if item.get("urgency") == "urgent" else "normal",
                    item["re"] if _is_id(item.get("re")) else None,
-                   item["check"] if isinstance(item.get("check"), str) else None)
+                   check if isinstance(check, str) and check else None)
 
     def to_json(self):
         return {"id": self.id, "from": self.sender, "from_name": self.sender_name, "to": list(self.to),
@@ -731,7 +732,8 @@ class Mailbox:
                     raise _Stopped
 
     def send(self, to, text, client_id=None, *, urgency=None, re=None):
-        """POST /api/send. Returns {id, recipients, check, check_id}. Retries Offline with the same client_id."""
+        """POST /api/send. Returns {id, recipients, check, check_id}, with check set to None
+        unless it is a non-empty string. Retries Offline with the same client_id."""
         to = _recipients(to)
         _check_text(text)
         client_id = client_id if client_id is not None else str(uuid.uuid4())
@@ -784,7 +786,8 @@ class Mailbox:
             result = self._call("POST", "send", body=entry)
             if not _is_id(result.get("id")) or not isinstance(result.get("recipients"), list):
                 raise Offline("could not read the mailbox server's answer to a send")
-            result.setdefault("check", None)
+            check = result.get("check")
+            result["check"] = check if isinstance(check, str) and check else None
             result.setdefault("check_id", None)
             return result
 
@@ -1481,10 +1484,14 @@ def _finish_open_workers():
 
 
 class AsyncMailbox:
-    """The same calls as coroutines. Never uses the event loop's default executor: send, list,
-    read and resend_outbox run on one worker thread this object owns. A second worker handles ack,
-    and a third stores handed-on ids and confirms withdrawals. With `executor`, all of them run
-    there instead. Each check runs independently on its own worker."""
+    """The same calls as coroutines. With no supplied executor, send, withdraw, delivery,
+    set_activity, list, read and resend_outbox share one owned worker. A second worker handles
+    calls to the public ack method. A third handles withdrawal confirmations, including
+    their internal ack, and stores handed-on ids when state_dir is set. A supplied executor
+    handles those three groups instead. Each check uses its own worker even with a supplied
+    executor. The receive loop has a separate thread. Without state_dir, handoff bookkeeping
+    runs on the event loop, as do on_state, on_withdrawn and close's polling. The event loop's
+    default executor is never used."""
 
     def __init__(self, credentials, state_dir=None, *, executor=None, **kwargs):
         if executor is not None and not isinstance(executor, Executor):
