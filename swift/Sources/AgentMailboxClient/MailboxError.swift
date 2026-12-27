@@ -92,7 +92,7 @@ func mailboxError(status: Int, body: [String: Any]?, route: String, secrets: [St
         return MailboxError(.updating, "the mailbox server is updating; try again in a few minutes",
                             status: status, code: code)
     case 400 where code == "invalid" && body?["message"] as? String == "Unknown API path"
-        && ["withdraw", "activity", "delivery"].contains(route):
+        && ["withdraw", "activity", "delivery", "check"].contains(route):
         return MailboxError(.unsupported, MailboxError.unsupported.message, status: status, code: code)
     case 400:
         return MailboxError(.invalid, "the mailbox server refused the request as invalid (\(detail))",

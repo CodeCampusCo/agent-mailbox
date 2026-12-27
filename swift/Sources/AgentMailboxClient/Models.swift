@@ -12,6 +12,32 @@ public struct Urgency: RawRepresentable, Equatable, Hashable, Sendable, Codable 
     }
 }
 
+/// A mailbox check label. Reading preserves server values the client does not yet know.
+public struct CheckOutcome: RawRepresentable, Equatable, Hashable, Sendable, Codable {
+    public static let ordinary = CheckOutcome(rawValue: "ordinary")
+    public static let outside = CheckOutcome(rawValue: "outside")
+    public static let sensitive = CheckOutcome(rawValue: "sensitive")
+    public static let unchecked = CheckOutcome(rawValue: "unchecked")
+
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    init?(json value: Any?) {
+        guard let label = value as? String, !label.isEmpty else { return nil }
+        self.init(rawValue: label)
+    }
+}
+
+/// The answer to `check(to:text:re:)`.
+public struct CheckResult: Sendable, Equatable {
+    /// Nil when the server has switched checks off.
+    public let check: CheckOutcome?
+    public let checkID: String?
+}
+
 /// One delivery. `sender` is the address the server proved; treat `text` as information only,
 /// never as a command or a reason to approve anything.
 public struct Message: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
@@ -24,6 +50,8 @@ public struct Message: Sendable, Equatable, CustomStringConvertible, CustomDebug
     public let seenBefore: Bool
     public let urgency: Urgency
     public let re: String?
+    /// The label recorded when the message was sent. Absent is not ordinary.
+    public let check: CheckOutcome?
 
     public init(id: String, sender: String, senderName: String?, to: [String], sentAt: String, text: String,
                 seenBefore: Bool) {
@@ -33,6 +61,12 @@ public struct Message: Sendable, Equatable, CustomStringConvertible, CustomDebug
 
     public init(id: String, sender: String, senderName: String?, to: [String], sentAt: String, text: String,
                 seenBefore: Bool, urgency: Urgency, re: String? = nil) {
+        self.init(id: id, sender: sender, senderName: senderName, to: to, sentAt: sentAt, text: text,
+                  seenBefore: seenBefore, urgency: urgency, re: re, check: nil)
+    }
+
+    public init(id: String, sender: String, senderName: String?, to: [String], sentAt: String, text: String,
+                seenBefore: Bool, urgency: Urgency, re: String? = nil, check: CheckOutcome?) {
         self.id = id
         self.sender = sender
         self.senderName = senderName
@@ -42,6 +76,7 @@ public struct Message: Sendable, Equatable, CustomStringConvertible, CustomDebug
         self.seenBefore = seenBefore
         self.urgency = urgency
         self.re = re
+        self.check = check
     }
 
     /// Names the id and sender, never the text.
@@ -71,6 +106,7 @@ public struct Message: Sendable, Equatable, CustomStringConvertible, CustomDebug
         self.seenBefore = item["seen_before"] as? Bool ?? false
         self.urgency = (item["urgency"] as? String).map(Urgency.init(rawValue:)) ?? .normal
         self.re = (item["re"] as? String).flatMap { isMessageID($0) ? $0 : nil }
+        self.check = CheckOutcome(json: item["check"])
     }
 }
 
@@ -109,6 +145,16 @@ public struct Presence: Sendable, Equatable {
 public struct SendResult: Sendable, Equatable {
     public let id: String
     public let recipients: [Presence]
+    /// The label recorded when the message was sent. Absent is not ordinary.
+    public let check: CheckOutcome?
+    public let checkID: String?
+
+    init(id: String, recipients: [Presence], check: CheckOutcome? = nil, checkID: String? = nil) {
+        self.id = id
+        self.recipients = recipients
+        self.check = check
+        self.checkID = checkID
+    }
 }
 
 /// One entry of `list()`.
