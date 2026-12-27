@@ -5,7 +5,7 @@ anything that is not one of the CLI plugins. It logs in once with a code from th
 page, then sends, lists, receives and acks mail on its own.
 
 - Python 3.11 or later, standard library only, no dependencies.
-- One module, `agent_mailbox_client.py`, version `0.1.0.dev8`.
+- One module, `agent_mailbox_client.py`, version `0.1.0.dev9`.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
@@ -180,8 +180,8 @@ withdrawals, and for other calls such as `send`, `list`, `read` and `resend_outb
 `ack` can run while the iterator handles later withdrawals and delivers later messages.
 Hand-offs queue behind withdrawal confirmations on their shared worker, so a stalled confirmation
 can still delay later mail. Calls on the same thread run one at a time, in order. If you pass an
-`executor`, those calls run there instead. `await box.check(...)` runs independently of send,
-ack and receive, even with a supplied executor. In-flight checks, like login requests, can be
+`executor`, those calls run there instead. Each `await box.check(...)` uses its own worker,
+even with a supplied executor. In-flight checks, like login requests, can be
 cut short at interpreter exit. For the mailbox's other daemon workers, interpreter exit waits
 for pending calls while the mailbox is open. The receive thread
 hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.

@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev8"
+__version__ = "0.1.0.dev9"
 
 import argparse
 import asyncio
@@ -1482,10 +1482,12 @@ def _finish_open_workers():
 
 
 class AsyncMailbox:
-    """The same calls as coroutines. Never uses the event loop's default executor: send, list,
-    read and resend_outbox run on one worker thread this object owns. A second worker handles ack,
-    and a third stores handed-on ids and confirms withdrawals. With `executor`, all of them run
-    there instead. Each check runs independently on its own worker."""
+    """The same calls as coroutines. With no supplied executor, send, withdraw, delivery,
+    set_activity, list, read and resend_outbox share one owned worker. A second worker handles
+    ack, and a third stores handed-on ids when state is enabled and confirms withdrawals.
+    A supplied executor handles those three groups of operations. Each check uses its own
+    worker even with a supplied executor. The receive loop has a separate thread, and close
+    waits on the event loop. The event loop's default executor is never used."""
 
     def __init__(self, credentials, state_dir=None, *, executor=None, **kwargs):
         if executor is not None and not isinstance(executor, Executor):
