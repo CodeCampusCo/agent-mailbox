@@ -4,8 +4,8 @@ A Python client for an agent mailbox server, for agents you write yourself: a ro
 anything that is not one of the CLI plugins. It logs in once with a code from the server's web
 page, then sends, lists, receives and acks mail on its own.
 
-- Python 3.11 or later, standard library only, no dependencies.
-- One module, `agent_mailbox_client.py`, version `0.1.0.dev9`.
+- Python 3.11 or later, with no required dependencies.
+- One module, `agent_mailbox_client.py`, version `0.1.0.dev10`.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
@@ -91,6 +91,63 @@ agent-mailbox-client read --credentials FILE   # prints unread mail as JSON and 
 `read` takes the mail away from any receiver of that address: use it to look, not beside a
 running receiver.
 
+## Signed confirmation
+
+Send first. A successful send needs no further action. When the server raises
+`ConfirmationRequired`, show the exact text and resolved recipient addresses. Sign only
+after the person presses or touches. A spoken yes never authorizes signing. If the
+person had already said yes, show the confirmation UI and wait for a press or touch.
+`NoConfirmationKey` means that the sender needs an approved key before this send can
+be confirmed. Both errors expose `check`, `check_id`, and `client_id`. A
+`ConfirmationRequired` also exposes `challenge`.
+
+Keep the original send fields for the confirmation. The following call belongs in the
+handler for the person's press or touch. Here `pending` is the
+`ConfirmationRequired` caught on the initial send and `request` contains the original
+`to`, `text`, and any `urgency` and `re`.
+
+```python
+request = dict(request, client_id=pending.client_id)
+confirmation = box.sign_confirmation(signer, pending.challenge, request, displayed_recipients)
+result = box.send(**request, confirmation=confirmation)
+```
+
+`displayed_recipients` contains the resolved addresses shown to the person.
+`box.sign_confirmation` compares these and the mailbox's own address with the
+challenge's `to` and `from`, raising `ConfirmationMismatch` on any difference before
+calling the signer. The configured URL supplies the signed origin. Use an ASCII hostname
+(including IDN A-labels) or IP address. Loopback HTTP works for `localhost` and
+`127.0.0.1`.
+
+If the signed send raises a fresh `ConfirmationRequired` for the same message, the
+handler may sign that fresh challenge once for the same press. Ask for a new press
+or touch if it still needs confirmation. Never refresh a challenge without a new
+act by the person. The signed retry keeps every original send field, including
+`client_id`. Signed requests are kept in memory for the call, with no outbox entry.
+
+Install the optional `cryptography` package to use file keys. Generate a signer once
+with `FileConfirmationSigner.generate()`, save it with `signer.save(key_path)` to a
+separate file beside the credentials file, and load it with
+`FileConfirmationSigner.load(key_path)` on later runs. Saving writes the key
+atomically with mode 0600. `box.enrol_key(signer)` returns a dictionary with
+`key_id`, `fingerprint` and `state`. Show the fingerprint so the owner can match it
+and approve the key. Call enrolment again with the same key to read its current
+`pending` or `active` state. An older server raises `Unsupported` for that call.
+Keep the private key and the token private. A file key allows the local software
+that can read it to sign.
+
+A hardware-backed implementation can supply the same `ConfirmationSigner` shape.
+Provide `public_spki` as DER bytes and `sign(message)` as ECDSA P-256 with SHA-256
+returning the 64 raw bytes `r || s`. The module-level helpers
+`confirmation_bytes`, `sign_confirmation`, and `confirmation_proof_bytes` take the
+configured URL explicitly. `confirmation_key_info(public_spki)` computes the key
+identifier and fingerprint locally. These helpers and the base client work without
+`cryptography` when a signer supplies its own implementation.
+
+Use the same API on `AsyncMailbox` with `await` for `send`, `sign_confirmation` and
+`enrol_key`. Handle `KeyInactive`, `BadSignature`, `BadProof`, `KeyRevoked`,
+`KeyOtherAgent` and `TooManyPending` by type or their `code` and `status` attributes.
+
 ## Receive and ack
 
 ```python
@@ -155,7 +212,7 @@ while the address is reachable and the session has a live lease.
 
 - Ids handed on are stored until their ack succeeds. After a restart they are not handed on again;
   `box.unacked()` lists them so you can ack them.
-- Each send is written to an outbox before its first request and removed on success or a definite
+- Each unsigned send is written to an outbox before its first request and removed on success or a definite
   refusal. A send refused with 408, 429 or 507 keeps its entry and will be resent with the same
   `client_id`: the receive loop resends what is left on start, and `box.resend_outbox()` does it on
   demand. Do not retry such a send yourself with a new `client_id`, or the message goes out twice.

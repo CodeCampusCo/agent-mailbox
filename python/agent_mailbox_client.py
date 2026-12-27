@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev9"
+__version__ = "0.1.0.dev10"
 
 import argparse
 import asyncio
@@ -17,6 +17,7 @@ import getpass
 import hashlib
 import http.client
 import inspect
+import ipaddress
 import json
 import logging
 import math
@@ -33,11 +34,15 @@ import time
 import uuid
 from concurrent.futures import Executor, Future
 from functools import partial
-from urllib.parse import urlencode, urlsplit
+from typing import Protocol
+from urllib.parse import unquote, urlencode, urlsplit
 
 __all__ = [
     "AsyncMailbox", "CheckResult", "Closed", "Credentials", "InUse", "Invalid", "Mailbox", "MailboxError", "Message",
-    "Offline", "Refused", "Revoked", "Timing", "Unreachable", "Unsupported", "Updating", "redeem",
+    "BadProof", "BadSignature", "ConfirmationMismatch", "ConfirmationRequired", "ConfirmationSigner",
+    "FileConfirmationSigner", "KeyInactive", "KeyOtherAgent", "KeyRevoked", "NoConfirmationKey",
+    "TooManyPending", "confirmation_bytes", "confirmation_key_info", "confirmation_proof_bytes",
+    "sign_confirmation", "Offline", "Refused", "Revoked", "Timing", "Unreachable", "Unsupported", "Updating", "redeem",
 ]
 
 log = logging.getLogger("agent_mailbox_client")
@@ -95,6 +100,60 @@ class Unsupported(MailboxError):
 class Refused(MailboxError):
     """HTTP 403, 404, 413, 429, 507 or another refusal, with the server's code and message.
     In the receive loop, 408 and 429 (from a proxy, say) back off as Offline does."""
+
+
+class NoConfirmationKey(Refused):
+    """The send requires confirmation and the sender has no active key."""
+
+    def __init__(self, check, check_id, *, status=428, code="no_key"):
+        super().__init__("the send requires an approved confirmation key", status=status, code=code)
+        self.check, self.check_id = check, check_id
+
+
+class ConfirmationRequired(Refused):
+    """The send requires a signature over the challenge and the request."""
+
+    def __init__(self, check, check_id, challenge, *, status=428, code="confirmation_required"):
+        super().__init__("the send requires confirmation", status=status, code=code)
+        self.check, self.check_id, self.challenge = check, check_id, challenge
+
+
+class KeyInactive(Refused):
+    """The signing key is not active for this sender."""
+
+
+class BadSignature(Refused):
+    """The confirmation signature failed verification."""
+
+
+class BadProof(Refused):
+    """The key enrolment proof failed verification."""
+
+
+class KeyRevoked(Refused):
+    """The key was revoked and cannot be enrolled again."""
+
+
+class KeyOtherAgent(Refused):
+    """The key already belongs to another agent."""
+
+
+class TooManyPending(Refused):
+    """The sender has reached the limit on pending keys."""
+
+
+class ConfirmationMismatch(Invalid):
+    """The challenge addresses differ from the expected sender or recipients."""
+
+
+_CONFIRMATION_ERRORS = {
+    "key_inactive": (KeyInactive, "the confirmation key is not active"),
+    "bad_signature": (BadSignature, "the confirmation signature does not verify"),
+    "bad_proof": (BadProof, "the key enrolment proof does not verify"),
+    "key_revoked": (KeyRevoked, "the confirmation key was revoked"),
+    "key_other_agent": (KeyOtherAgent, "the confirmation key belongs to another agent"),
+    "too_many_pending": (TooManyPending, "too many keys are waiting for approval"),
+}
 
 
 class Closed(MailboxError):
@@ -300,6 +359,14 @@ def _error(status, result, route, secrets):
     if message is not None:
         message = redact(message, secrets)[:500]
     detail = f"{code}: {message}" if code and message else code or f"HTTP {status}"
+    if status == 428 and route == "send":
+        if code == "confirmation_required":
+            return ConfirmationRequired(result.get("check"), result.get("check_id"), result.get("challenge"))
+        if code == "no_key":
+            return NoConfirmationKey(result.get("check"), result.get("check_id"))
+    if status == 403 and code in _CONFIRMATION_ERRORS:
+        error_type, description = _CONFIRMATION_ERRORS[code]
+        return error_type(description, status=status, code=code)
     if status == 401:
         if route == "redeem":
             return Revoked("the code is invalid, expired or already used; ask the owner for a new code",
@@ -313,7 +380,7 @@ def _error(status, result, route, secrets):
     if status >= 500 and status != 507:
         return Offline(f"the mailbox server failed (HTTP {status})", status=status, code=code)
     if status == 400:
-        if (route in ("withdraw", "activity", "delivery", "check") and code == "invalid"
+        if (route in ("withdraw", "activity", "delivery", "check", "confirm_key") and code == "invalid"
                 and message == "Unknown API path"):
             return Unsupported("the mailbox server does not recognize this feature", status=status, code=code)
         return Invalid(f"the mailbox server refused the request as invalid ({detail})", status=status, code=code)
@@ -407,6 +474,165 @@ def _fsync_folder(folder):
             os.fsync(fd)
     finally:
         os.close(fd)
+
+
+# Signed confirmation
+
+
+class ConfirmationSigner(Protocol):
+    """An uncompressed P-256 SPKI and an ECDSA-SHA256 signer returning raw r||s bytes."""
+
+    @property
+    def public_spki(self) -> bytes: ...
+
+    def sign(self, message: bytes) -> bytes: ...
+
+
+def _key_modules():
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, utils
+    except ImportError:
+        raise Unsupported("file confirmation keys require the optional cryptography package") from None
+    return hashes, serialization, ec, utils
+
+
+class FileConfirmationSigner:
+    """A P-256 private key that can be saved to a 0600 PKCS#8 PEM file."""
+
+    def __init__(self, private_key):
+        _, serialization, ec, _ = _key_modules()
+        if not isinstance(private_key, ec.EllipticCurvePrivateKey) or not isinstance(private_key.curve, ec.SECP256R1):
+            raise Invalid("confirmation requires a P-256 private key")
+        self._key = private_key
+        self._spki = private_key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+    @property
+    def public_spki(self):
+        return self._spki
+
+    @classmethod
+    def generate(cls):
+        _, _, ec, _ = _key_modules()
+        return cls(ec.generate_private_key(ec.SECP256R1()))
+
+    @classmethod
+    def load(cls, path):
+        _, serialization, _, _ = _key_modules()
+        with open(os.fspath(path), "rb") as f:
+            try:
+                key = serialization.load_pem_private_key(f.read(), password=None)
+            except (ValueError, TypeError):
+                raise Invalid("the confirmation key file must contain an unencrypted P-256 PEM key") from None
+        return cls(key)
+
+    def save(self, path):
+        """Atomically write the private key with mode 0600, like Credentials.save()."""
+        _, serialization, _, _ = _key_modules()
+        pem = self._key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                      serialization.NoEncryption())
+        _AtomicFile(path).commit(pem.decode("ascii"))
+
+    def sign(self, message):
+        hashes, _, ec, utils = _key_modules()
+        der = self._key.sign(message, ec.ECDSA(hashes.SHA256()))
+        r, s = utils.decode_dss_signature(der)
+        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def _confirmation_origin(url):
+    # Use the configured URL, with an ASCII hostname or an IDN A-label.
+    try:
+        parts = urlsplit(url)
+        host = unquote(parts.hostname or "").lower()
+        port = parts.port
+        if parts.scheme not in ("http", "https"):
+            raise ValueError
+        if ":" in host:
+            host = "[" + ipaddress.IPv6Address(host).compressed + "]"
+            if "%" in host:
+                raise ValueError
+        elif not re.fullmatch(r"[a-z0-9._-]+", host):
+            raise ValueError
+        elif re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", host.rstrip(".").rsplit(".", 1)[-1]):
+            host = str(ipaddress.IPv4Address(host.removesuffix(".")))
+    except (ValueError, TypeError, AttributeError):
+        raise Invalid("use an HTTP or HTTPS URL with an ASCII hostname or IP address for confirmation") from None
+    default_port = 443 if parts.scheme == "https" else 80
+    return f"{parts.scheme}://{host}" + (f":{port}" if port is not None and port != default_port else "")
+
+
+def _field(value):
+    raw = value.encode("utf-8") if isinstance(value, str) else value
+    return len(raw).to_bytes(4, "big") + raw
+
+
+def _hex(value, length):
+    return isinstance(value, str) and len(value) == length and re.fullmatch(r"[0-9a-f]+", value) is not None
+
+
+def confirmation_key_info(public_spki):
+    """Return (key_id, fingerprint) for the signer's DER SPKI."""
+    if not isinstance(public_spki, bytes) or len(public_spki) != 91:
+        raise Invalid("confirmation requires a 91-byte P-256 public SPKI")
+    digest = hashlib.sha256(public_spki).hexdigest()
+    return digest[:32], " ".join(digest[i:i + 4] for i in range(0, 20, 4))
+
+
+def confirmation_proof_bytes(origin, address, public_spki):
+    """Encode the key enrolment proof using the configured URL and own address."""
+    return b"".join(map(_field, ("agent-mailbox key v1", _confirmation_origin(origin), address, public_spki)))
+
+
+def confirmation_bytes(challenge, origin, request, expected_from, expected_to, key_id):
+    """Encode a send for signing after checking the expected resolved addresses.
+
+    request is the original send's fields, including its explicit client_id.
+    expected_to is the list of resolved addresses displayed for the person's approval.
+    """
+    if not isinstance(challenge, dict):
+        raise Invalid("invalid confirmation challenge")
+    sender, recipients = challenge.get("from"), challenge.get("to")
+    if not isinstance(sender, str) or not sender:
+        raise Invalid("invalid confirmation challenge sender")
+    if (not isinstance(recipients, list) or not recipients
+            or not all(isinstance(a, str) and a for a in recipients)
+            or recipients != sorted(set(recipients))):
+        raise Invalid("invalid confirmation challenge recipients")
+    if sender != expected_from or recipients != sorted(set(_recipients(expected_to))):
+        raise ConfirmationMismatch("the confirmation challenge addresses do not match the expected addresses")
+    nonce, expiry = challenge.get("nonce"), challenge.get("expires_at")
+    if (not _hex(nonce, 64) or not _hex(key_id, 32) or not isinstance(expiry, str)
+            or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", expiry)):
+        raise Invalid("invalid confirmation challenge or key identifier")
+    text, cid = request.get("text"), request.get("client_id")
+    _check_text(text)
+    parent, urgency = request.get("re"), request.get("urgency")
+    if (not isinstance(cid, str) or not cid.strip()
+            or (parent is not None and not _is_id(parent))
+            or urgency not in (None, "normal", "urgent")):
+        raise Invalid("invalid confirmation request")
+    header = b"".join(map(_field, ("agent-mailbox confirm v1", _confirmation_origin(origin),
+                                   sender, key_id, bytes.fromhex(nonce), expiry)))
+    targets = len(recipients).to_bytes(4, "big") + b"".join(map(_field, recipients))
+    payload = b"".join(map(_field, (hashlib.sha256(text.encode()).digest(), parent or "",
+                                    urgency or "normal", cid)))
+    return header + targets + payload
+
+
+def _signature_hex(signer, message):
+    signature = signer.sign(message)
+    if not isinstance(signature, bytes) or len(signature) != 64:
+        raise Invalid("the confirmation signer must return a 64-byte raw signature")
+    return signature.hex()
+
+
+def sign_confirmation(signer, challenge, origin, request, expected_from, expected_to):
+    """Return the confirmation field for the original send after a person's press or touch."""
+    key_id, _ = confirmation_key_info(signer.public_spki)
+    message = confirmation_bytes(challenge, origin, request, expected_from, expected_to, key_id)
+    return {"nonce": challenge["nonce"], "key_id": key_id, "signature": _signature_hex(signer, message)}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -688,7 +914,13 @@ class Mailbox:
 
     def _call(self, method, route, *, track=None, **kwargs):
         self._check_open()
-        return self._http.call(method, route, token=self.credentials.token, secrets=(self.credentials.token,),
+        secrets = [self.credentials.token]
+        body = kwargs.get("body")
+        if route == "confirm_key" and body:
+            secrets.append(body["proof"])
+        if route == "send" and body and "confirmation" in body:
+            secrets.append(body["confirmation"]["signature"])
+        return self._http.call(method, route, token=self.credentials.token, secrets=secrets,
                                timeout=kwargs.pop("timeout", self.timing.request_timeout),
                                track=track or self._tracker(), **kwargs)
 
@@ -731,9 +963,10 @@ class Mailbox:
                 elif stop.wait(delay):
                     raise _Stopped
 
-    def send(self, to, text, client_id=None, *, urgency=None, re=None):
+    def send(self, to, text, client_id=None, *, urgency=None, re=None, confirmation=None):
         """POST /api/send. Returns {id, recipients, check, check_id}, with check set to None
-        unless it is a non-empty string. Retries Offline with the same client_id."""
+        unless it is a non-empty string. Retries Offline with the same client_id.
+        ConfirmationRequired and NoConfirmationKey expose the client_id of the refused send."""
         to = _recipients(to)
         _check_text(text)
         client_id = client_id if client_id is not None else str(uuid.uuid4())
@@ -749,9 +982,31 @@ class Mailbox:
             if not _is_id(re):
                 raise Invalid("Invalid message id")
             entry["re"] = re
-        if self._state:
+        if confirmation is not None:
+            if (not isinstance(confirmation, dict) or set(confirmation) != {"nonce", "key_id", "signature"}
+                    or not all(_hex(confirmation[k], n) for k, n in (("nonce", 64), ("key_id", 32),
+                                                                     ("signature", 128)))):
+                raise Invalid("invalid confirmation")
+            entry["confirmation"] = dict(confirmation)
+        elif self._state:
             self._state.put(entry)
         return self._send(entry, fresh=True)
+
+    def sign_confirmation(self, signer, challenge, request, expected_to):
+        """Sign with this mailbox's configured origin and address."""
+        return sign_confirmation(signer, challenge, self.credentials.url, request, self.address, expected_to)
+
+    def enrol_key(self, signer):
+        """Submit a proof of possession and return key_id, fingerprint and state."""
+        self._check_open()
+        spki = signer.public_spki
+        key_id, fingerprint = confirmation_key_info(spki)
+        proof = _signature_hex(signer, confirmation_proof_bytes(self.credentials.url, self.address, spki))
+        result = self._call("POST", "confirm_key", body={"public_key": spki.hex(), "proof": proof})
+        if (result.get("key_id") != key_id or result.get("fingerprint") != fingerprint
+                or result.get("state") not in ("pending", "active")):
+            raise Offline("could not read the mailbox server's key enrolment answer")
+        return {"key_id": key_id, "fingerprint": fingerprint, "state": result["state"]}
 
     def check(self, to, text, re=None, timeout=None):
         """POST /api/check once, without sending or queuing a message."""
@@ -797,7 +1052,9 @@ class Mailbox:
             if fresh and self._state:
                 self._state.drop(entry["client_id"])
             raise
-        except (Offline, Updating, Revoked, Closed) as error:
+        except (Offline, Updating, Revoked, Closed, ConfirmationRequired, NoConfirmationKey) as error:
+            if isinstance(error, (ConfirmationRequired, NoConfirmationKey)) and self._state:
+                self._state.drop(entry["client_id"])
             error.client_id = entry["client_id"]
             raise
         except MailboxError as error:
@@ -1484,9 +1741,9 @@ def _finish_open_workers():
 
 
 class AsyncMailbox:
-    """The same calls as coroutines. With no supplied executor, send, withdraw, delivery,
-    set_activity, list, read and resend_outbox share one owned worker. A second worker handles
-    calls to the public ack method. A third handles withdrawal confirmations, including
+    """The same calls as coroutines. With no supplied executor, send, sign_confirmation,
+    enrol_key, withdraw, delivery, set_activity, list, read and resend_outbox share one owned
+    worker. A second worker handles calls to the public ack method. A third handles withdrawal confirmations, including
     their internal ack, and stores handed-on ids when state_dir is set. A supplied executor
     handles those three groups instead. Each check uses its own worker even with a supplied
     executor. The receive loop has a separate thread. Without state_dir, handoff bookkeeping
@@ -1510,8 +1767,15 @@ class AsyncMailbox:
         self.mailbox._check_open()  # not the executor's RuntimeError once close() shut it down
         return await asyncio.get_running_loop().run_in_executor(executor or self._executor, fn, *args)
 
-    async def send(self, to, text, client_id=None, *, urgency=None, re=None):
-        return await self._run(partial(self.mailbox.send, to, text, client_id, urgency=urgency, re=re))
+    async def send(self, to, text, client_id=None, *, urgency=None, re=None, confirmation=None):
+        return await self._run(partial(self.mailbox.send, to, text, client_id, urgency=urgency, re=re,
+                                       confirmation=confirmation))
+
+    async def sign_confirmation(self, signer, challenge, request, expected_to):
+        return await self._run(self.mailbox.sign_confirmation, signer, challenge, request, expected_to)
+
+    async def enrol_key(self, signer):
+        return await self._run(self.mailbox.enrol_key, signer)
 
     async def check(self, to, text, re=None, timeout=None):
         worker = _Worker("agent-mailbox-async-check", finish_at_exit=False)

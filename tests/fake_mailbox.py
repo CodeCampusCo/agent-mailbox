@@ -1,9 +1,11 @@
 import contextlib
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import re
+import secrets
 import socket
 import socketserver
 import threading
@@ -13,8 +15,9 @@ from urllib.parse import parse_qs, urlsplit
 
 
 class Fault(Exception):
-    def __init__(self, status, code, message=None):
+    def __init__(self, status, code, message=None, **details):
         self.status, self.code, self.message = status, code, message or code
+        self.details = details
 
 
 def invalid_json_constant(value):
@@ -65,6 +68,8 @@ class FakeMailbox:
         self.check_started = threading.Event()
         self.check_disconnected = threading.Event()
         self.send_check = None
+        self.require_confirmation = False
+        self.confirm_keys, self.confirm_challenges = {}, {}
         self.storage_full = False
         self.daily_limit = 2000
         self.hold = 0.3
@@ -115,7 +120,7 @@ class FakeMailbox:
                         return
                     status = 200
                 except Fault as e:
-                    status, out = e.status, {"error": e.code, "message": e.message}
+                    status, out = e.status, {"error": e.code, "message": e.message, **e.details}
                 body = out if isinstance(out, bytes) else json.dumps(out).encode()
                 try:
                     self.send_response(status)
@@ -282,7 +287,8 @@ class FakeMailbox:
         }
         if not self.old_server:
             shapes.update(withdraw=("POST", {"id"}), delivery=("GET", {"id"}),
-                          activity=("POST", {"session", "activity"}), check=("POST", {"to", "text"}))
+                          activity=("POST", {"session", "activity"}), check=("POST", {"to", "text"}),
+                          confirm_key=("POST", {"public_key", "proof"}))
         verb, required = shapes.get(route, ("", set()))
         if not verb or path != "/api/" + route or route in self.unknown_paths:
             raise Fault(400, "invalid", "Unknown API path")
@@ -294,7 +300,7 @@ class FakeMailbox:
         if route != "redeem":
             if not address:
                 raise Fault(401, "unauthorized")
-            if route in ("activity", "withdraw", "delivery", "check") and self.agents[address]["role"] != "agent":
+            if route in ("activity", "withdraw", "delivery", "check", "confirm_key") and self.agents[address]["role"] != "agent":
                 raise Fault(403, "refused")
             self.touch(address)
         if method == "POST":
@@ -306,7 +312,10 @@ class FakeMailbox:
                 raise Fault(400, "invalid") from None
         if not isinstance(args, dict) or not required <= args.keys():
             raise Fault(400, "invalid")
-        self.calls.append((method, path, args))
+        logged = {k: v for k, v in args.items() if k not in ("proof", "confirmation")}
+        self.calls.append((method, path, logged))
+        if route == "confirm_key":
+            return self.enrol_key(address, args)
         if route in ("redeem", "join"):
             if not isinstance(args["kind"], str) or not self.label(args["kind"]):
                 raise Fault(400, "invalid")
@@ -435,6 +444,102 @@ class FakeMailbox:
     def visible(caller, agent):
         return caller.split("@")[1] == agent.split("@")[1]
 
+    @staticmethod
+    def signed_fields(*values):
+        fields = (value.encode() if isinstance(value, str) else value for value in values)
+        return b"".join(len(field).to_bytes(4, "big") + field for field in fields)
+
+    @staticmethod
+    def verify_signature(public_key, message, signature):
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+        try:
+            key = serialization.load_der_public_key(public_key)
+            if (not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1)
+                    or key.public_bytes(serialization.Encoding.DER,
+                                        serialization.PublicFormat.SubjectPublicKeyInfo) != public_key):
+                return False
+            sig = bytes.fromhex(signature)
+            der = utils.encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big"))
+            key.verify(der, message, ec.ECDSA(hashes.SHA256()))
+        except (ValueError, InvalidSignature):
+            return False
+        return True
+
+    @staticmethod
+    def is_hex(value, length):
+        return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value) is not None
+
+    def enrol_key(self, address, args):
+        spki, proof = args["public_key"], args["proof"]
+        if not self.is_hex(spki, 182) or not self.is_hex(proof, 128):
+            raise Fault(400, "invalid")
+        public_key = bytes.fromhex(spki)
+        message = self.signed_fields("agent-mailbox key v1", self.url, address, public_key)
+        if not self.verify_signature(public_key, message, proof):
+            raise Fault(403, "bad_proof")
+        digest = hashlib.sha256(public_key).hexdigest()
+        key_id = digest[:32]
+        fingerprint = " ".join(digest[i:i + 4] for i in range(0, 20, 4))
+        now = self.now()
+        expired = [kid for kid, key in self.confirm_keys.items()
+                   if key["address"] == address and key["state"] == "pending" and key["expires"] <= now]
+        for kid in expired:
+            del self.confirm_keys[kid]
+        if key_id in self.confirm_keys:
+            record = self.confirm_keys[key_id]
+            if record["address"] != address:
+                raise Fault(403, "key_other_agent")
+            if record["state"] == "revoked":
+                raise Fault(403, "key_revoked")
+        else:
+            if sum(key["state"] == "pending" and key["address"] == address
+                   for key in self.confirm_keys.values()) >= 3:
+                raise Fault(403, "too_many_pending")
+            record = {"address": address, "state": "pending", "public_key": public_key, "expires": now + 3600}
+            self.confirm_keys[key_id] = record
+        return {"key_id": key_id, "fingerprint": fingerprint, "state": record["state"]}
+
+    def confirm_send(self, address, cid, to, body, parent_id, urgency, confirmation, verdict):
+        active = {key_id: key["public_key"] for key_id, key in self.confirm_keys.items()
+                  if key["address"] == address and key["state"] == "active"}
+        check, check_id = verdict
+        details = {"check": check, "check_id": check_id}
+        key = address, cid
+        recipients = sorted(to)
+        digest = (recipients, hashlib.sha256(body.encode()).digest(), parent_id, urgency)
+        now = self.now()
+        challenge, matched, expires, label = self.confirm_challenges.get(key, (None, None, 0, details))
+        if (confirmation and matched == digest and expires > now
+                and confirmation["nonce"] == challenge["nonce"]):
+            key_id = confirmation["key_id"]
+            if not active:
+                raise Fault(428, "no_key", **label)
+            if key_id not in active:
+                raise Fault(403, "key_inactive")
+            fields = self.signed_fields
+            message = (fields("agent-mailbox confirm v1", self.url, address, key_id,
+                              bytes.fromhex(challenge["nonce"]), challenge["expires_at"])
+                       + len(recipients).to_bytes(4, "big") + fields(*recipients)
+                       + fields(digest[1], parent_id or "", urgency, cid))
+            if not self.verify_signature(active[key_id], message, confirmation["signature"]):
+                raise Fault(403, "bad_signature")
+            del self.confirm_challenges[key]
+            return label["check"], label["check_id"]
+        if check == "ordinary":
+            return verdict
+        if not active:
+            raise Fault(428, "no_key", **details)
+        if matched != digest or expires - now < 30:
+            expires = now + 120
+            challenge = {"nonce": secrets.token_hex(32), "expires_at": self.stamp(expires),
+                         "from": address, "to": recipients}
+            label = details
+            self.confirm_challenges[key] = challenge, digest, expires, label
+        raise Fault(428, "confirmation_required", challenge=challenge, **label)
+
     def send(self, address, args):
         to, body, cid = (args[k] for k in ("to", "text", "client_id"))
         if (not isinstance(to, list) or not 1 <= len(to) <= 20 or not isinstance(body, str)
@@ -451,6 +556,12 @@ class FakeMailbox:
         parent_id = None if self.old_server else args.get("re")
         if urgency not in ("urgent", "normal"):
             raise Fault(400, "invalid", "urgency must be urgent or normal")
+        confirmation = args.get("confirmation") if not self.old_server else None
+        if not self.old_server and "confirmation" in args:
+            if (not isinstance(confirmation, dict) or set(confirmation) != {"nonce", "key_id", "signature"}
+                    or not all(self.is_hex(confirmation[k], n) for k, n in (("nonce", 64), ("key_id", 32),
+                                                                           ("signature", 128)))):
+                raise Fault(400, "invalid", "Invalid confirmation")
         has_parent = not self.old_server and "re" in args
         parent = self.message(parent_id) if has_parent else None
         key = address, cid
@@ -487,14 +598,18 @@ class FakeMailbox:
             raise Fault(429, "daily_limit")
         if self.storage_full:
             raise Fault(507, "storage_full")
+        enforced = not self.old_server and self.require_confirmation
+        check = self.send_check or ("sensitive", "fixture-check")
+        if enforced and (confirmation or check[0] != "ordinary"):
+            check = self.confirm_send(address, cid, to, body, parent_id, urgency, confirmation, check)
         mid = f"{len(self.mail) + 1:016d}"
         self.mail.append({"id": mid, "from": address, "from_name": self.agents[address]["display_name"],
                           "to": to, "sent_at": self.stamp(now), "day": day, "text": body, "seen": set(), "read": set(),
                           "urgency": urgency, "re": parent_id, "withdrawn_at": None, "notice_sent": set(),
                           "confirmed": {}, "fetched_at": {}, "acked_at": {}})
         result = {"id": mid, "recipients": [self.presence(a) for a in to]}
-        if not self.old_server and self.send_check is not None:
-            outcome, check_id = self.send_check
+        if not self.old_server and (self.send_check is not None or enforced):
+            outcome, check_id = check
             self.mail[-1]["check"] = outcome
             result.update(check=outcome, check_id=check_id)
         self.sends[key] = to, body, urgency, parent_id, result
