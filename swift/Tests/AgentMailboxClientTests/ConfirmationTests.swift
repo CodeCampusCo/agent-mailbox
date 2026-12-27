@@ -152,6 +152,11 @@ final class ConfirmationCallTests: FakeCase {
     private let text = "Review this draft."
     private let resolved = ["lead@owner"]
 
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        try fake.command("require_openssl")
+    }
+
     private func expect(_ code: ConfirmationError.Code, status: Int,
                         _ request: () async throws -> Void) async throws -> ConfirmationError {
         do {
@@ -242,6 +247,102 @@ final class ConfirmationCallTests: FakeCase {
                                                       clientID: "expiry", urgency: .urgent, expectedTo: resolved)
         _ = try await box.send(to: ["lead"], text: text, clientID: "expiry", urgency: .urgent, confirmation: resigned)
         XCTAssertEqual(try fake.unread("lead@owner"), 1)
+    }
+
+    func testMalformedChallengesAreRefusedBeforeSigning() async throws {
+        let signer = RecordingSigner(publicSPKI: try scalarOne().publicSPKI, output: Data(repeating: 0, count: 64))
+        let valid: [String: Any] = [
+            "nonce": String(repeating: "a", count: 64), "expires_at": "2026-12-28T09:02:00.000Z",
+            "from": "one@owner", "to": ["lead@owner", "two@owner"],
+        ]
+        XCTAssertNotNil(ConfirmationChallenge(json: valid))
+        let cases: [(String, String, Any)] = [
+            ("short nonce", "nonce", String(repeating: "a", count: 63)),
+            ("uppercase nonce", "nonce", String(repeating: "A", count: 64)),
+            ("non-hex nonce", "nonce", String(repeating: "g", count: 64)),
+            ("expiry without milliseconds", "expires_at", "2026-12-28T09:02:00Z"),
+            ("non-string recipient", "to", ["lead@owner", 2] as [Any]),
+            ("unsorted recipients", "to", ["two@owner", "lead@owner"]),
+            ("duplicate recipients", "to", ["lead@owner", "lead@owner"]),
+            ("empty recipient list", "to", [String]()),
+            ("empty recipient", "to", ["", "lead@owner"]),
+        ]
+        for (label, field, value) in cases {
+            var malformed = valid
+            malformed[field] = value
+            XCTAssertNil(ConfirmationChallenge(json: malformed), label)
+            let response: [String: Any] = [
+                "error": "confirmation_required", "check": "sensitive", "check_id": "fixture-check",
+                "challenge": malformed,
+            ]
+            let body = try JSONSerialization.data(withJSONObject: response)
+            let url = try fake.reply(428, String(decoding: body, as: UTF8.self))
+            let credentials = try Credentials(url: url, address: "one@owner", token: "fixture-token")
+            let box = try await self.box(credentials: credentials)
+            do {
+                _ = try await box.send(to: ["lead", "two"], text: text, clientID: "malformed")
+                XCTFail("Expected refusal for \(label)")
+            } catch let error as MailboxError {
+                XCTAssertEqual(error.kind, .refused, label)
+                XCTAssertEqual(error.status, 428, label)
+            } catch let error as ConfirmationError {
+                XCTFail("Malformed challenge exposed as typed confirmation for \(label)")
+                if let challenge = error.challenge {
+                    _ = try? await box.signConfirmation(signer: signer, challenge: challenge, text: text,
+                                                        clientID: "malformed", expectedTo: ["lead@owner", "two@owner"])
+                }
+            }
+        }
+        XCTAssertTrue(signer.messages.all.isEmpty)
+    }
+
+    func testConfirmedReplyBindsParentID() async throws {
+        let box = try await box()
+        let signer = try scalarOne()
+        let parent = try await box.send(to: ["lead"], text: "A message to reply to.")
+        let key = try await box.enrolKey(signer: signer)
+        try fake.command("confirm_key_state", ["key_id": key.keyID, "state": "active"])
+        try fake.set("require_confirmation", true)
+        let required = try await expect(.confirmationRequired, status: 428) {
+            _ = try await box.send(to: ["lead"], text: text, clientID: "reply", re: parent.id)
+        }
+        let challenge = try XCTUnwrap(required.challenge)
+        let missingParent = try await box.signConfirmation(signer: signer, challenge: challenge, text: text,
+                                                           clientID: "reply", expectedTo: resolved)
+        _ = try await expect(.badSignature, status: 403) {
+            _ = try await box.send(to: ["lead"], text: text, clientID: "reply", re: parent.id,
+                                   confirmation: missingParent)
+        }
+        let confirmation = try await box.signConfirmation(signer: signer, challenge: challenge, text: text,
+                                                          clientID: "reply", re: parent.id, expectedTo: resolved)
+        let reply = try await box.send(to: ["lead"], text: text, clientID: "reply", re: parent.id,
+                                       confirmation: confirmation)
+        XCTAssertEqual(reply.check, .sensitive)
+        XCTAssertEqual(try fake.unread("lead@owner"), 2)
+        XCTAssertEqual(try fake.bodies("send").last?["re"] as? String, parent.id)
+    }
+
+    func testEchoedSignatureAndProofAreRedacted() async throws {
+        let box = try await box()
+        let proof = Data(repeating: 0x7b, count: 64)
+        let signer = RecordingSigner(publicSPKI: try scalarOne().publicSPKI, output: proof)
+        try fake.set("echo_confirmation_errors", true)
+        let proofError = await assertKind(.invalid) {
+            _ = try await box.enrolKey(signer: signer)
+        }
+        let proofMessage = try XCTUnwrap(proofError?.message)
+        XCTAssertTrue(proofMessage.contains("Rejected proof: [redacted]"))
+        XCTAssertFalse(proofMessage.contains(hex(proof)))
+
+        let signature = String(repeating: "ab", count: 64)
+        let confirmation = try SendConfirmation(nonce: String(repeating: "a", count: 64),
+                                                keyID: String(repeating: "b", count: 32), signature: signature)
+        let signatureError = await assertKind(.invalid) {
+            _ = try await box.send(to: ["lead"], text: text, clientID: "redaction", confirmation: confirmation)
+        }
+        let signatureMessage = try XCTUnwrap(signatureError?.message)
+        XCTAssertTrue(signatureMessage.contains("Rejected signature: [redacted]"))
+        XCTAssertFalse(signatureMessage.contains(signature))
     }
 
     func testEnrolmentErrors() async throws {

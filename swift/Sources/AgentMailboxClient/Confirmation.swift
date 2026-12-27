@@ -221,7 +221,9 @@ extension Mailbox {
                                                              expectedTo: expectedTo)
     }
 
-    /// Submits a signed proof of possession. The owner must approve a pending key.
+    /// Signs a fresh proof of possession on every call. The owner must approve a pending key.
+    /// Each approval poll with a Secure Enclave key requires authentication. Poll slowly or
+    /// after the person takes an action, such as tapping a button to check approval.
     public func enrolKey(signer: any ConfirmationSigner) async throws -> ConfirmationEnrolment {
         try checkOpen()
         let spki = signer.publicSPKI

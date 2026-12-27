@@ -60,7 +60,8 @@ public struct SecureEnclaveConfirmationSigner: ConfirmationSigner {
         self.promptReason = promptReason
     }
 
-    /// Returns the same key with a localized reason for its next use in a signing or enrolment call.
+    /// Returns a copy that uses this localized reason for every subsequent signing or enrolment call.
+    /// Pass the copy directly to a helper when the reason should apply to only that operation.
     public func withPromptReason(_ reason: String?) -> Self {
         Self(wrappedKey: wrappedKey, publicSPKI: publicSPKI, promptReason: reason)
     }
@@ -73,6 +74,11 @@ public struct SecureEnclaveConfirmationSigner: ConfirmationSigner {
     /// `LAError.biometryNotEnrolled`, `LAError.biometryLockout` or a Security error.
     /// System errors propagate directly, including any underlying LocalAuthentication error.
     public func sign(_ message: Data) async throws -> Data {
+        try await sign(message, promptReason: promptReason)
+    }
+
+    /// Signs with a localized reason for this operation only. Nil uses the system default.
+    public func sign(_ message: Data, promptReason: String?) async throws -> Data {
         try await runEnclaveSignature(context: EnclaveAuthenticationContext(), reason: promptReason) { context in
             let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: wrappedKey,
                                                                authenticationContext: context.value)
@@ -106,7 +112,18 @@ func runEnclaveSignature<Context: EnclaveAuthentication>(
     if let reason {
         context.localizedReason = reason
     }
-    defer { context.invalidate() }
+    let invalidated = Locked(false)
+    let invalidate: @Sendable () -> Void = {
+        let first = invalidated.withLock { value in
+            let first = !value
+            value = true
+            return first
+        }
+        if first {
+            context.invalidate()
+        }
+    }
+    defer { invalidate() }
     return try await withTaskCancellationHandler {
         try Task.checkCancellation()
         let result: Result<Data, Error> = await withCheckedContinuation { continuation in
@@ -118,7 +135,7 @@ func runEnclaveSignature<Context: EnclaveAuthentication>(
         try Task.checkCancellation()
         return try result.get()
     } onCancel: {
-        context.invalidate()
+        invalidate()
     }
 }
 #endif

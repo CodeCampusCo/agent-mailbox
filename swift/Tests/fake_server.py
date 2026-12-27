@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -27,9 +28,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests")
 
 from fake_mailbox import CUT, FakeMailbox, Fault, LocalHTTPServer, STALL, invalid_json_constant  # noqa: E402
 
+OPENSSL_REQUIRED = "openssl is required to verify confirmation signatures in the Swift fake server"
+
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
             "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths", "stall_mark",
-            "future_values", "fail_plain_ack", "send_check", "require_confirmation"}
+            "future_values", "fail_plain_ack", "send_check", "require_confirmation", "echo_confirmation_errors"}
 
 
 class SwiftFakeMailbox(FakeMailbox):
@@ -37,6 +40,7 @@ class SwiftFakeMailbox(FakeMailbox):
     future_values = False
     fail_plain_ack = False
     require_confirmation = False
+    echo_confirmation_errors = False
 
     def __init__(self):
         super().__init__()
@@ -65,6 +69,8 @@ class SwiftFakeMailbox(FakeMailbox):
                 raise Fault(400, "invalid")
             self.touch(address)
             self.record_call(method, path, body)
+            if self.echo_confirmation_errors:
+                raise Fault(400, "invalid", "Rejected proof: " + body["proof"])
             return self.enrol_key(address, body)
         if self.fail_plain_ack and method == "POST" and path == "/api/mark_read":
             body = json.loads(args)
@@ -108,6 +114,8 @@ class SwiftFakeMailbox(FakeMailbox):
                     or not all(self.is_hex(confirmation[k], n) for k, n in (("nonce", 64), ("key_id", 32),
                                                                           ("signature", 128)))):
                 raise Fault(400, "invalid", "Invalid confirmation")
+            if self.echo_confirmation_errors:
+                raise Fault(400, "invalid", "Rejected signature: " + confirmation["signature"])
         return super().send(address, args)
 
     def send_verdict(self, address, cid, to, body, parent_id, urgency, args):
@@ -143,10 +151,13 @@ class SwiftFakeMailbox(FakeMailbox):
                 file.write(pem)
             with open(sig_file, "wb") as file:
                 file.write(der)
-            result = subprocess.run(
-                ["openssl", "dgst", "-sha256", "-verify", key_file, "-signature", sig_file],
-                input=message, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=5,
-            )
+            try:
+                result = subprocess.run(
+                    ["openssl", "dgst", "-sha256", "-verify", key_file, "-signature", sig_file],
+                    input=message, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=5,
+                )
+            except FileNotFoundError:
+                raise Fault(500, "internal", OPENSSL_REQUIRED) from None
         return result.returncode == 0
 
     @staticmethod
@@ -327,6 +338,10 @@ def main():
     replies, silents, floods = {}, {}, []
 
     def command(op, args):
+        if op == "require_openssl":
+            if shutil.which("openssl") is None:
+                raise RuntimeError(OPENSSL_REQUIRED)
+            return None
         if op == "confirm_key_state":
             fake.confirm_keys[args["key_id"]]["state"] = args["state"]
             return None

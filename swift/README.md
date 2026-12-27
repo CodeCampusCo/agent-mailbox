@@ -247,9 +247,13 @@ On a supported Mac, check `SecureEnclaveConfirmationSigner.isAvailable`. Create 
 `.biometryCurrentSet` or `.userPresence` and save it with `save(to:)` to a file in your app's
 Application Support directory. Reopen the same file with `init(contentsOf:)`. The file holds a
 wrapped key bound to this device. Key creation is available after the first unlock and each
-signature uses a fresh authentication context. To set a localized reason for one operation,
-pass `signer.withPromptReason("Confirm message to the displayed recipient")` to
-`signConfirmation` or `enrolKey`.
+signature uses a fresh authentication context. Use `sign(_:promptReason:)` to provide a localized
+reason for a direct signature. For `signConfirmation` or `enrolKey`, pass
+`signer.withPromptReason("Confirm message to the displayed recipient")` directly to the helper.
+The returned signer keeps that reason for every call made with it.
+
+CI tests the Secure Enclave signer's authentication seam. A real key and system prompt require
+Secure Enclave hardware.
 
 When the person cancels the prompt, treat `LAError.userCancel` or `errSecUserCanceled` as a
 decline. Cancelling the Swift task dismisses the prompt and throws `CancellationError`.
@@ -266,8 +270,9 @@ let enrolment = try await box.enrolKey(signer: signer)
 
 Enrolment signs a proof of possession and returns the key ID, fingerprint and `.pending` or
 `.active` state. Show the fingerprint so the owner can compare it and approve the key on the
-owner page. A Secure Enclave proof requires authentication. Resubmitting the proof for the same
-key returns its current state. An old server throws `MailboxError` with kind `.unsupported`.
+owner page. Each call signs a fresh proof, even when polling the same key for its current state.
+With a Secure Enclave key, every poll requires authentication. Poll slowly or after a person's
+act, such as tapping a button to check approval. An old server throws `MailboxError` with kind `.unsupported`.
 The next enrolment attempt tries the route again.
 
 `ConfirmationKeyInfo(publicSPKI:)` computes the ID and fingerprint locally. The free
