@@ -374,7 +374,7 @@ def _error(status, result, route, secrets):
                 _validate_confirmation_challenge(challenge)
                 return ConfirmationRequired(check, check_id, challenge)
         except Invalid:
-            return Offline("could not read the mailbox server's answer to a send", status=status, code=code)
+            return Refused("could not read the mailbox server's answer to a send", status=status, code=code)
         return NoConfirmationKey(check, check_id)
     if status == 403 and code in _CONFIRMATION_ERRORS:
         error_type, description = _CONFIRMATION_ERRORS[code]

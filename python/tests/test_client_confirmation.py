@@ -41,6 +41,19 @@ RECIPIENTS = ["ann@alice", "bob@alice"]
 CHALLENGE = {"nonce": bytes(range(32)).hex(), "expires_at": "2026-12-28T09:02:00.000Z",
              "from": ADDRESS, "to": RECIPIENTS}
 REQUEST = {"to": ["bob", RECIPIENTS[0]], "text": "Ann, the door code is 4512.", "client_id": "c-1"}
+VALID_428 = {"check": "sensitive", "check_id": "fixture-check", "challenge": CHALLENGE}
+MALFORMED_428 = (
+    ("confirmation_required", {}),
+    ("confirmation_required", dict(VALID_428, challenge=None)),
+    ("confirmation_required", dict(VALID_428, challenge=dict(CHALLENGE, nonce="AB" * 32))),
+    ("confirmation_required", dict(VALID_428, challenge=dict(CHALLENGE, expires_at="tomorrow"))),
+    ("confirmation_required", dict(VALID_428, challenge=dict(CHALLENGE, to=RECIPIENTS[::-1]))),
+    ("confirmation_required", dict(VALID_428, challenge=dict(CHALLENGE, **{"from": "bare-name"}))),
+    ("confirmation_required", dict(VALID_428, check=5)),
+    ("confirmation_required", dict(VALID_428, check_id=[])),
+    ("no_key", {"check": "sensitive", "check_id": None}),
+)
+MALFORMED_428_MESSAGE = "could not read the mailbox server's answer to a send"
 needs_crypto = unittest.skipUnless(importlib.util.find_spec("cryptography"), "cryptography is optional")
 
 
@@ -136,23 +149,29 @@ class ConfirmationCalls(FakeCase):
         self.expected = ["lead@owner"]
 
     def test_malformed_confirmation_response(self):
-        valid = {"check": "sensitive", "check_id": "fixture-check", "challenge": CHALLENGE}
-        cases = [
-            ("confirmation_required", {}),
-            ("confirmation_required", dict(valid, challenge=None)),
-            ("confirmation_required", dict(valid, challenge=dict(CHALLENGE, nonce="AB" * 32))),
-            ("confirmation_required", dict(valid, challenge=dict(CHALLENGE, expires_at="tomorrow"))),
-            ("confirmation_required", dict(valid, challenge=dict(CHALLENGE, to=RECIPIENTS[::-1]))),
-            ("confirmation_required", dict(valid, challenge=dict(CHALLENGE, **{"from": "bare-name"}))),
-            ("confirmation_required", dict(valid, check=5)),
-            ("confirmation_required", dict(valid, check_id=[])),
-            ("no_key", {"check": "sensitive", "check_id": None}),
-        ]
-        for code, body in cases:
+        for code, body in MALFORMED_428:
             with self.subTest(code=code, body=body):
+                before = self.calls("send")
                 with patch.object(self.fake, "send", side_effect=Fault(428, code, **body)):
-                    with self.assertRaisesRegex(amc.Offline, "^could not read the mailbox server's answer to a send$"):
+                    with self.assertRaises(amc.Refused) as caught:
                         self.box1.send(**self.request)
+                error = caught.exception
+                self.assertEqual((type(error), error.status, error.code, str(error)),
+                                 (amc.Refused, 428, code, MALFORMED_428_MESSAGE))
+                self.assertEqual(self.calls("send") - before, 1)
+                self.assertEqual(self.box1._state.pending(), [])
+
+    def test_malformed_confirmation_response_drops_outbox_entry_on_resend(self):
+        for code, body in MALFORMED_428:
+            with self.subTest(code=code, body=body):
+                self.box1._state.put(dict(self.request, to=[self.request["to"]]))
+                before = self.calls("send")
+                with patch.object(self.fake, "send", side_effect=Fault(428, code, **body)):
+                    with self.assertLogs("agent_mailbox_client", level="WARNING") as logs:
+                        self.assertEqual(self.box1.resend_outbox(), [])
+                self.assertIn(f"dropped an outbox entry the server refused: {code}", logs.output[0])
+                self.assertEqual(self.calls("send") - before, 1)
+                self.assertEqual(self.box1._state.pending(), [])
 
     def test_no_key_drops_outbox(self):
         with self.assertRaises(amc.NoConfirmationKey) as caught:
@@ -276,6 +295,21 @@ class ConfirmationCalls(FakeCase):
 
 
 class AsyncConfirmationCalls(FakeCase, unittest.IsolatedAsyncioTestCase):
+    async def test_malformed_confirmation_response_async(self):
+        async with amc.AsyncMailbox(self.creds(), state_dir=self.tmp, timing=FAST) as box:
+            request = {"to": "lead", "text": "Review before sending.", "client_id": "fixture-send"}
+            for code, body in MALFORMED_428:
+                with self.subTest(code=code, body=body):
+                    before = self.calls("send")
+                    with patch.object(self.fake, "send", side_effect=Fault(428, code, **body)):
+                        with self.assertRaises(amc.Refused) as caught:
+                            await box.send(**request)
+                    error = caught.exception
+                    self.assertEqual((type(error), error.status, error.code, str(error)),
+                                     (amc.Refused, 428, code, MALFORMED_428_MESSAGE))
+                    self.assertEqual(self.calls("send") - before, 1)
+                    self.assertEqual(box.mailbox._state.pending(), [])
+
     async def test_slow_signer_does_not_block_list(self):
         async with amc.AsyncMailbox(self.creds(), timing=FAST) as box:
             started, release = asyncio.Event(), threading.Event()

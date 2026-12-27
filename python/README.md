@@ -218,8 +218,9 @@ while the address is reachable and the session has a live lease.
   `client_id`: the receive loop resends what is left on start, and `box.resend_outbox()` does it on
   demand. Do not retry such a send yourself with a new `client_id`, or the message goes out twice.
   A 428 response with `confirmation_required` or `no_key` is a definite refusal and drops
-  the outbox entry. Use `send()` directly when you need to handle confirmation, so your
-  client receives the refusal and can present the challenge if one was issued.
+  the outbox entry. A malformed response with either code raises `Refused` on a direct
+  send, without an automatic retry. Use `send()` directly when you need to handle
+  confirmation, so your client receives the refusal and can present the challenge if one was issued.
   The outbox preserves urgency and reply IDs. Entries from older releases can still be resent.
 
 ### More than 100 fetched, unread messages
