@@ -1,15 +1,17 @@
+import asyncio
 import builtins
 import hashlib
 import importlib.util
 import os
 import stat
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from support import amc, FakeCase, FAST
+from support import amc, FakeCase, FAST, Fault
 
 ORIGIN = "https://mailbox.example"
-ADDRESS = bytes.fromhex("726f626f7440616c696365").decode()
+ADDRESS = "robot@alice"
 SPKI = bytes.fromhex(
     "3059301306072a8648ce3d020106082a8648ce3d03010703420004"
     "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
@@ -34,7 +36,7 @@ SEND_VECTOR = bytes.fromhex(
     "00000020 a56b1689dc8cfd287efce5407cd669de668b2d8acc186577cc1f73d9230c03b8"
     "00000000 00000006 6e6f726d616c 00000003 632d31"
 )
-RECIPIENTS = [bytes.fromhex(a).decode() for a in ("616e6e40616c696365", "626f6240616c696365")]
+RECIPIENTS = ["ann@alice", "bob@alice"]
 CHALLENGE = {"nonce": bytes(range(32)).hex(), "expires_at": "2026-12-28T09:02:00.000Z",
              "from": ADDRESS, "to": RECIPIENTS}
 REQUEST = {"to": ["bob", RECIPIENTS[0]], "text": "Ann, the door code is 4512.", "client_id": "c-1"}
@@ -84,6 +86,17 @@ class ConfirmationVectors(unittest.TestCase):
                 amc.sign_confirmation(signer, CHALLENGE, ORIGIN, REQUEST, sender, targets)
         signer.sign.assert_not_called()
 
+    def test_invalid_signing_arguments(self):
+        signer = Mock(public_spki=SPKI)
+        cases = [(None, RECIPIENTS), (REQUEST, None), (dict(REQUEST, client_id="\ud800"), RECIPIENTS)]
+        for request, expected_to in cases:
+            with self.subTest(request=request, expected_to=expected_to):
+                with self.assertRaises(amc.Invalid):
+                    amc.confirmation_bytes(CHALLENGE, ORIGIN, request, ADDRESS, expected_to, KEY_ID)
+                with self.assertRaises(amc.Invalid):
+                    amc.sign_confirmation(signer, CHALLENGE, ORIGIN, request, ADDRESS, expected_to)
+        signer.sign.assert_not_called()
+
     def test_missing_crypto_error(self):
         original_import = builtins.__import__
 
@@ -93,7 +106,7 @@ class ConfirmationVectors(unittest.TestCase):
             return original_import(name, *args, **kwargs)
 
         with patch("builtins.__import__", side_effect=without_crypto):
-            with self.assertRaisesRegex(amc.Unsupported, "cryptography"):
+            with self.assertRaisesRegex(amc.MissingCryptoDependency, "cryptography"):
                 amc.FileConfirmationSigner.generate()
 
     @needs_crypto
@@ -120,6 +133,25 @@ class ConfirmationCalls(FakeCase):
         self.box1 = self.box(state_dir=self.tmp)
         self.request = {"to": "lead", "text": "Review before sending.", "client_id": "fixture-send"}
         self.expected = ["lead@owner"]
+
+    def test_malformed_confirmation_response(self):
+        valid = {"check": "sensitive", "check_id": "fixture-check", "challenge": CHALLENGE}
+        cases = [
+            ("confirmation_required", {}),
+            ("confirmation_required", dict(valid, challenge=None)),
+            ("confirmation_required", dict(valid, challenge=dict(CHALLENGE, nonce="AB" * 32))),
+            ("confirmation_required", dict(valid, challenge=dict(CHALLENGE, expires_at="tomorrow"))),
+            ("confirmation_required", dict(valid, challenge=dict(CHALLENGE, to=RECIPIENTS[::-1]))),
+            ("confirmation_required", dict(valid, challenge=dict(CHALLENGE, **{"from": "bare-name"}))),
+            ("confirmation_required", dict(valid, check=5)),
+            ("confirmation_required", dict(valid, check_id=[])),
+            ("no_key", {"check": "sensitive", "check_id": None}),
+        ]
+        for code, body in cases:
+            with self.subTest(code=code, body=body):
+                with patch.object(self.fake, "send", side_effect=Fault(428, code, **body)):
+                    with self.assertRaisesRegex(amc.Offline, "^could not read the mailbox server's answer to a send$"):
+                        self.box1.send(**self.request)
 
     def test_no_key_drops_outbox(self):
         with self.assertRaises(amc.NoConfirmationKey) as caught:
@@ -212,8 +244,31 @@ class ConfirmationCalls(FakeCase):
         self.assertEqual(self.box1.enrol_key(signer)["state"], "pending")
 
 
-@needs_crypto
 class AsyncConfirmationCalls(FakeCase, unittest.IsolatedAsyncioTestCase):
+    async def test_slow_signer_does_not_block_list(self):
+        async with amc.AsyncMailbox(self.creds(), timing=FAST) as box:
+            started, release = asyncio.Event(), threading.Event()
+            loop = asyncio.get_running_loop()
+
+            def sign(message):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(10):
+                    raise AssertionError("test did not release signer")
+                return bytes(64)
+
+            signer = Mock(public_spki=SPKI, sign=sign)
+            challenge = dict(CHALLENGE, to=["lead@owner"], **{"from": box.address})
+            signing = asyncio.create_task(box.sign_confirmation(signer, challenge, REQUEST, ["lead@owner"]))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                listed = await asyncio.wait_for(box.list(), 3)
+                self.assertIn("agents", listed)
+                self.assertFalse(signing.done())
+            finally:
+                release.set()
+                await signing
+
+    @needs_crypto
     async def test_async_confirmation(self):
         self.fake.require_confirmation = True
         self.fake.url = f"http://localhost:{self.fake.port}"

@@ -125,7 +125,8 @@ or touch if it still needs confirmation. Never refresh a challenge without a new
 act by the person. The signed retry keeps every original send field, including
 `client_id`. Signed requests are kept in memory for the call, with no outbox entry.
 
-Install the optional `cryptography` package to use file keys. Generate a signer once
+Install the optional `cryptography` package to use file keys. File-key operations raise
+`MissingCryptoDependency` when the package cannot be imported. Generate a signer once
 with `FileConfirmationSigner.generate()`, save it with `signer.save(key_path)` to a
 separate file beside the credentials file, and load it with
 `FileConfirmationSigner.load(key_path)` on later runs. Saving writes the key
@@ -216,6 +217,9 @@ while the address is reachable and the session has a live lease.
   refusal. A send refused with 408, 429 or 507 keeps its entry and will be resent with the same
   `client_id`: the receive loop resends what is left on start, and `box.resend_outbox()` does it on
   demand. Do not retry such a send yourself with a new `client_id`, or the message goes out twice.
+  A 428 response with `confirmation_required` or `no_key` is a definite refusal and drops
+  the outbox entry. Use `send()` directly when you need to handle confirmation, so your
+  client receives the refusal and can present the challenge if one was issued.
   The outbox preserves urgency and reply IDs. Entries from older releases can still be resent.
 
 ### More than 100 fetched, unread messages
@@ -239,9 +243,9 @@ confirmation can delay that work. Without `state_dir`, handoff bookkeeping runs 
 If you pass an `executor`, it takes the place of the three workers. The iterator can handle later
 withdrawals and deliver later messages during a held public `ack` with the owned workers or an
 executor with enough available threads. With a single-thread executor, calls submitted to it queue
-behind each other. Each `await box.check(...)` uses its own worker,
-even with a supplied executor. In-flight checks, like login requests, can be
-cut short at interpreter exit. For the mailbox's other daemon workers, interpreter exit waits
+behind each other. Each `check` and `sign_confirmation` call uses its own worker,
+even with a supplied executor. A signing prompt can stay open while other mailbox calls run.
+In-flight checks and signing calls, like login requests, can be cut short at interpreter exit. For the mailbox's other daemon workers, interpreter exit waits
 for pending calls while the mailbox is open. The receive thread
 hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
 
@@ -359,3 +363,5 @@ python3 -m unittest discover -s tests
 The tests run against the fake server in the repository's `tests/fake_mailbox.py`. The packaging tests build the
 wheel and sdist with `build` or `uv` (or use `AGENT_MAILBOX_CLIENT_DIST`), check their contents,
 and install the wheel in a fresh virtual environment.
+
+The signing and enrolment tests that use real keys require `cryptography` and skip without it.
