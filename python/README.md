@@ -120,7 +120,7 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
 - `close()` stops the loop from any thread, also during a held wait, a TCP connect or a TLS
   handshake, and waits up to `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the
   same without waiting.
-- `close()` is final: after it, every call that would make a request (`send`, `list`, `read`,
+- `close()` is final: after it, every call that would make a request (`send`, `check`, `list`, `read`,
   `ack`, `resend_outbox`, `receive`) raises `Closed`. After `stop()` you may call `receive` again.
 - A call under way in another thread ends too. `close()` shuts down its socket and the call raises
   `Closed` without another attempt; a send keeps its outbox entry and `.client_id`. `stop()` lets a
@@ -181,9 +181,9 @@ withdrawals, and for other calls such as `send`, `list`, `read` and `resend_outb
 Hand-offs queue behind withdrawal confirmations on their shared worker, so a stalled confirmation
 can still delay later mail. Calls on the same thread run one at a time, in order. If you pass an
 `executor`, those calls run there instead. `await box.check(...)` runs independently of send,
-ack and receive, even with a supplied executor. Its own workers are daemon threads: once the mailbox
-is closed they never hold up interpreter exit, while the calls of one not closed are finished at exit, as a
-`ThreadPoolExecutor`'s would be. The receive thread
+ack and receive, even with a supplied executor. In-flight checks, like login requests, can be
+cut short at interpreter exit. For the mailbox's other daemon workers, interpreter exit waits
+for pending calls while the mailbox is open. The receive thread
 hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
 
 ```python
@@ -263,7 +263,11 @@ from 1 s doubling to 60 s with full jitter, `updating` backoff from 60 s doublin
 20% jitter, 2 s for `close()`, and 3 attempts per send or ack. Every time must be a finite number
 above 0, the read batch 1 to 100 and the attempts at least 1, or `Timing` raises `Invalid`.
 
-Calls on `Mailbox` and `AsyncMailbox` can exceed their transport timeouts:
+The timeout for `check()`, like the timeout for `redeem()`, is a single deadline for
+the whole request, including name resolution and reading the response. If it expires, the
+caller gets `Offline` even if the resolver is still running.
+
+Other calls on `Mailbox` and `AsyncMailbox` can exceed their transport timeouts:
 
 - The 10 s (and the wait's 55 s) is a timeout per socket operation, not per request: it bounds the
   TCP connect, the TLS handshake and each send or receive on the socket. A server that answers

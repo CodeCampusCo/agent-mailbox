@@ -608,10 +608,10 @@ class _State:
 # The client
 
 
-def _recipients(to):
+def _recipients(to, *, action="send"):
     to = [to] if isinstance(to, str) else list(to)
     if not 1 <= len(to) <= MAX_RECIPIENTS:
-        raise Invalid(f"send to 1 to {MAX_RECIPIENTS} addresses")
+        raise Invalid(f"{action} to 1 to {MAX_RECIPIENTS} addresses")
     for address in to:
         if not isinstance(address, str) or not address.strip() or address.count("@") > 1:
             raise Invalid("each recipient is a name or name@handle")
@@ -753,7 +753,7 @@ class Mailbox:
 
     def check(self, to, text, re=None, timeout=None):
         """POST /api/check once, without sending or queuing a message."""
-        body = {"to": _recipients(to), "text": text}
+        body = {"to": _recipients(to, action="check"), "text": text}
         _check_text(text)
         if re is not None:
             if not _is_id(re):
@@ -765,11 +765,15 @@ class Mailbox:
             return self._call("POST", "check", body=body, timeout=transport_timeout, track=track)
 
         timeout = self.timing.request_timeout if timeout is None else timeout
-        result = _call_with_deadline("check", timeout, request, track_call=self._tracker())
+        try:
+            result = _call_with_deadline("check", timeout, request, track_call=self._tracker())
+        except Offline:
+            self._check_open()
+            raise
         outcome, check_id = result.get("check", _UNSET), result.get("check_id")
         if outcome is None:
             return CheckResult(None, None)
-        if not isinstance(outcome, str) or not isinstance(check_id, str):
+        if not isinstance(outcome, str) or not outcome or not isinstance(check_id, str) or not check_id:
             raise Offline("could not read the mailbox server's answer to a check")
         return CheckResult(outcome, check_id)
 
