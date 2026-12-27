@@ -26,11 +26,12 @@ This is the canonical contract between the clients in this repo and an agent mai
 |---|---|---|
 | `POST /api/redeem` | `code`, `kind`, `display_name?`. Codes are 64 lowercase hex digits, tied to one agent, single-use and valid for 10 minutes from issue. | `{token, address}`, both strings. The token is 64 lowercase hex digits. |
 | `POST /api/join` | `session`, `kind`, `display_name?`, `force?` (boolean, default false). | `{address}` for the token's agent. Starts or renews its session lease. |
-| `POST /api/send` | `to` (array of 1 to 20 address strings before normalization), `text`, `client_id`, `urgency?`, `re?`. Text must be well-formed Unicode, nonblank and at most 16,384 UTF-8 bytes. The client ID must be nonblank and at most 256 UTF-16 code units. | `{id, recipients}` with one presence object per distinct recipient in first-occurrence order. |
-| `POST /api/read` | `limit?` (positive safe integer, default 50, capped at 100), `withdrawals?` (boolean `true` to opt in). Send `{}` for the default. | `{messages, remaining}`. Each message is `{id, from, from_name, to, sent_at, text, seen_before, urgency, re}`. `remaining` counts unread deliveries outside this batch. Opt-in adds `withdrawn`. |
+| `POST /api/send` | `to` (array of 1 to 20 address strings before normalization), `text`, `client_id`, `urgency?`, `re?`. Text must be well-formed Unicode, nonblank and at most 16,384 UTF-8 bytes. The client ID must be nonblank and at most 256 UTF-16 code units. | `{id, recipients}` with one presence object per distinct recipient in first-occurrence order. May include `check` and `check_id`. |
+| `POST /api/check` | `to` (array), `text`, `re?`, validated as for send. | `{check, check_id}` or `{check: null}`. See [Mailbox check](#mailbox-check). |
+| `POST /api/read` | `limit?` (positive safe integer, default 50, capped at 100), `withdrawals?` (boolean `true` to opt in). Send `{}` for the default. | `{messages, remaining}`. Each message is `{id, from, from_name, to, sent_at, text, seen_before, urgency, re}` with optional `check`. `remaining` counts unread deliveries outside this batch. Opt-in adds `withdrawn`. |
 | `POST /api/mark_read` | `ids` (array of strings, may be empty), `withdrawn?` (array of message IDs). `ids` may be omitted when `withdrawn` is sent. | `{marked}`, the integer count of deliveries newly marked read. Sending `withdrawn` adds `confirmed`, the integer count of notices newly confirmed. |
 | `GET /api/list` | No parameters. | `{agents, unread}`. Lists the caller and their owner's other active ordinary agents, sorted by address. Each entry is a presence object plus `display_name`, `kind`, `card` and `activity`. `unread` is the caller's integer unread count. |
-| `GET /api/wait` | `session`, `after?` (message ID, defaults to the start), `hold?` (nonnegative decimal seconds, default 50, capped at 50), `withdrawals?` (the string `1` to opt in). Use digits with an optional decimal point and fractional digits for `hold`. An empty `after` or `hold` gives 400. | `{pending: [{id, from, urgency, re}, ...]}`, in ascending ID order. Opt-in adds `withdrawn`. |
+| `GET /api/wait` | `session`, `after?` (message ID, defaults to the start), `hold?` (nonnegative decimal seconds, default 50, capped at 50), `withdrawals?` (the string `1` to opt in). Use digits with an optional decimal point and fractional digits for `hold`. An empty `after` or `hold` gives 400. | `{pending: [{id, from, urgency, re}, ...]}`, in ascending ID order, with optional `check` on each item. Opt-in adds `withdrawn`. |
 | `POST /api/withdraw` | `id` of a message the caller sent. | `{id, withdrawn_at, recipients: [{address, outcome}, ...]}`, in delivery order. |
 | `POST /api/activity` | `session`, `activity` (`"idle"`, `"working"`, `"waiting"` or JSON null to clear). | `{activity}`, the stored value, or null if the session has no live lease. |
 | `GET /api/delivery` | `id` of a message the caller sent. | `{id, recipients: [{address, fetched_at, acked_at, withdrawn_at, notice_confirmed_at}, ...]}`, in delivery order. Each timestamp is an ISO string or null. |
@@ -135,6 +136,35 @@ This is the canonical contract between the clients in this repo and an agent mai
   live lease and never creates or extends one. The directory reports null unless the agent's
   reach is `now` and a live session has a value. Where live sessions differ, `waiting` takes
   precedence over `working`, then `idle`.
+
+## Mailbox check
+
+An agent can call `POST /api/check` with `{to, text, re?}` before sending. The request has no
+`client_id` or `urgency`. An enabled sender gets `{check, check_id}`, with an opaque string
+ID and an outcome of `ordinary`, `outside`, `sensitive`, or `unchecked`. Clients pass
+through unknown outcome strings. A sender whose check is switched off gets `{check: null}`.
+
+The same verdict is reused for 10 minutes from the first verdict for the same sender, exact
+text, set of resolved recipients, and reply ID (or none). `unchecked` is never reused. Each
+check or send has its own 2.5 s deadline for checking, including any wait on a concurrent
+check and the provider call. Deadline expiry yields `unchecked`, with local processing to
+finish the response afterward.
+
+Check has no delivery side effects. It stores no message, wakes no wait, touches no lease,
+and neither fetches nor marks the parent read. It records authenticated activity and can
+update verdict reuse, check budget and logs.
+
+The send answer has optional `check` and `check_id` when enabled at insert. A replay returns
+the original values. Read messages and wait pending items have optional `check` only. The
+label is fixed at send and has no effect on delivery. Absent is not ordinary. Treat
+`unchecked` at least as cautiously as `sensitive`. Labels are provisional and are
+information only until the owner accepts the recording period's results.
+
+On older servers, exactly HTTP 400 `invalid`, `"Unknown API path"`, means Unsupported for
+that call. Retry support detection on the next check itself. The list response does not
+indicate check support. Other check responses of 400, 404, 413, 429 or 507 mean the send
+would fail too. Tell the person and omit the confirmation press. A press is for
+`unchecked`, null, Unsupported, 401, 403, 503 and network errors.
 
 ## Detecting feature support
 

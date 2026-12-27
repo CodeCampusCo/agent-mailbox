@@ -59,6 +59,12 @@ class FakeMailbox:
         self.stall_wait = False
         self.stalled, self.stall_release = threading.Event(), threading.Event()
         self.send_responses = []
+        self.check_responses = []
+        self.check_delay = 0
+        self.check_byte_interval = 0
+        self.check_started = threading.Event()
+        self.check_disconnected = threading.Event()
+        self.send_check = None
         self.storage_full = False
         self.daily_limit = 2000
         self.hold = 0.3
@@ -81,6 +87,11 @@ class FakeMailbox:
                     with fake.wake:
                         fake.user_agents.append(self.headers.get("User-Agent"))
                         out = fake.call(self.command, path.path, args, token)
+                    if path.path == "/api/check":
+                        fake.check_started.set()
+                        fake.stall_release.wait(fake.check_delay)
+                        if isinstance(out, Fault):
+                            raise out
                     if out is STALL:
                         fake.stalled.set()
                         fake.stall_release.wait()
@@ -106,20 +117,28 @@ class FakeMailbox:
                 except Fault as e:
                     status, out = e.status, {"error": e.code, "message": e.message}
                 body = out if isinstance(out, bytes) else json.dumps(out).encode()
-                with contextlib.suppress(OSError):
+                try:
                     self.send_response(status)
                     if status == 401 and path.path != "/api/redeem":
                         self.send_header("WWW-Authenticate", "Bearer")
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
-                    if path.path == "/api/redeem" and fake.redeem_byte_interval:
+                    interval = 0
+                    if path.path == "/api/check":
+                        interval = fake.check_byte_interval
+                    elif path.path == "/api/redeem":
+                        interval = fake.redeem_byte_interval
+                    if interval:
                         for byte in body:
                             self.wfile.write(bytes([byte]))
-                            if fake.stall_release.wait(fake.redeem_byte_interval):
+                            if fake.stall_release.wait(interval):
                                 return
                     else:
                         self.wfile.write(body)
+                except OSError:
+                    if path.path == "/api/check":
+                        fake.check_disconnected.set()
 
             do_GET = do_POST = handle_api
 
@@ -263,7 +282,7 @@ class FakeMailbox:
         }
         if not self.old_server:
             shapes.update(withdraw=("POST", {"id"}), delivery=("GET", {"id"}),
-                          activity=("POST", {"session", "activity"}))
+                          activity=("POST", {"session", "activity"}), check=("POST", {"to", "text"}))
         verb, required = shapes.get(route, ("", set()))
         if not verb or path != "/api/" + route or route in self.unknown_paths:
             raise Fault(400, "invalid", "Unknown API path")
@@ -275,7 +294,7 @@ class FakeMailbox:
         if route != "redeem":
             if not address:
                 raise Fault(401, "unauthorized")
-            if route in ("activity", "withdraw", "delivery") and self.agents[address]["role"] != "agent":
+            if route in ("activity", "withdraw", "delivery", "check") and self.agents[address]["role"] != "agent":
                 raise Fault(403, "refused")
             self.touch(address)
         if method == "POST":
@@ -325,6 +344,8 @@ class FakeMailbox:
             return {"address": address}
         if route == "send":
             return self.send(address, args)
+        if route == "check":
+            return self.check_responses.pop(0) if self.check_responses else {"check": None}
         if route == "list":
             return {"agents": [{k: agent[k] for k in ("display_name", "kind", "card")}
                                | self.presence(addr) | ({} if self.old_server else {"activity": self.activity(addr)})
@@ -371,6 +392,8 @@ class FakeMailbox:
                 m["fetched_at"].setdefault(address, self.stamp(self.now()))
                 if not self.old_server:
                     messages[-1].update(urgency=m["urgency"], re=m["re"])
+                    if "check" in m:
+                        messages[-1]["check"] = m["check"]
             return self.with_notices({"messages": messages, "remaining": max(0, len(unread) - limit)},
                                      address, not self.old_server and args.get("withdrawals") is True)
         if route == "mark_read":
@@ -470,6 +493,10 @@ class FakeMailbox:
                           "urgency": urgency, "re": parent_id, "withdrawn_at": None, "notice_sent": set(),
                           "confirmed": {}, "fetched_at": {}, "acked_at": {}})
         result = {"id": mid, "recipients": [self.presence(a) for a in to]}
+        if not self.old_server and self.send_check is not None:
+            outcome, check_id = self.send_check
+            self.mail[-1]["check"] = outcome
+            result.update(check=outcome, check_id=check_id)
         self.sends[key] = to, body, urgency, parent_id, result
         self.wake.notify_all()
         if self.drop_send:
@@ -511,7 +538,9 @@ class FakeMailbox:
             self.leases[key] = token, self.now() + 60
         def pending():
             fields = ("id", "from") if self.old_server else ("id", "from", "urgency", "re")
-            return [{field: m[field] for field in fields} for m in self.unread(address) if m["id"] > after]
+            return [{field: m[field] for field in fields}
+                    | ({"check": m["check"]} if not self.old_server and "check" in m else {})
+                    for m in self.unread(address) if m["id"] > after]
 
         def unsent():
             return opted_in and any(address not in m["notice_sent"] for m in self.notices(address))

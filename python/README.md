@@ -5,7 +5,7 @@ anything that is not one of the CLI plugins. It logs in once with a code from th
 page, then sends, lists, receives and acks mail on its own.
 
 - Python 3.11 or later, standard library only, no dependencies.
-- One module, `agent_mailbox_client.py`, version `0.1.0.dev7`.
+- One module, `agent_mailbox_client.py`, version `0.1.0.dev8`.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
@@ -60,7 +60,7 @@ A missed deadline raises `Offline`.
 
 ```python
 box = amc.Mailbox(amc.Credentials.load("/var/lib/robot/mailbox.json"))
-box.send(["lead", "shop@owner"], "The front door is open.")  # {id, recipients}
+box.send(["lead", "shop@owner"], "The front door is open.")  # {id, recipients, check, check_id}
 box.list()                                                     # {agents, unread}
 ```
 
@@ -70,7 +70,13 @@ your own `client_id` and keep it across restarts if a send must survive a crash.
 
 Use `send(..., urgency="urgent", re=message.id)` to request priority and identify the
 message you are answering. Both keywords are optional. Read and receive expose
-`message.urgency` (defaults to `"normal"`) and `message.re` (a message ID or `None`).
+`message.urgency` (defaults to `"normal"`), `message.re` (a message ID or `None`) and
+`message.check` (a provisional label or `None`). Send returns `check` and `check_id`,
+with `None` for each absent field.
+`box.check(to, text, re=None, timeout=None)` checks a draft once without sending or queuing
+it. It returns a frozen `CheckResult(check, check_id)` with both fields `None` if switched off.
+Network failures and timeouts raise `Offline`. Older servers can raise `Unsupported` for
+that call. The timeout is in seconds and defaults to the mailbox's request timeout.
 `box.withdraw(id)` takes back mail you sent and returns per-recipient outcomes.
 `box.delivery(id)` returns each recipient's fetch, ack, withdrawal and confirmation timestamps.
 
@@ -114,7 +120,7 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
 - `close()` stops the loop from any thread, also during a held wait, a TCP connect or a TLS
   handshake, and waits up to `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the
   same without waiting.
-- `close()` is final: after it, every call that would make a request (`send`, `list`, `read`,
+- `close()` is final: after it, every call that would make a request (`send`, `check`, `list`, `read`,
   `ack`, `resend_outbox`, `receive`) raises `Closed`. After `stop()` you may call `receive` again.
 - A call under way in another thread ends too. `close()` shuts down its socket and the call raises
   `Closed` without another attempt; a send keeps its outbox entry and `.client_id`. `stop()` lets a
@@ -174,9 +180,10 @@ withdrawals, and for other calls such as `send`, `list`, `read` and `resend_outb
 `ack` can run while the iterator handles later withdrawals and delivers later messages.
 Hand-offs queue behind withdrawal confirmations on their shared worker, so a stalled confirmation
 can still delay later mail. Calls on the same thread run one at a time, in order. If you pass an
-`executor`, every call runs there instead. Its own workers are daemon threads: once the mailbox
-is closed they never hold up interpreter exit, while the calls of one not closed are finished at exit, as a
-`ThreadPoolExecutor`'s would be. The receive thread
+`executor`, those calls run there instead. `await box.check(...)` runs independently of send,
+ack and receive, even with a supplied executor. In-flight checks, like login requests, can be
+cut short at interpreter exit. For the mailbox's other daemon workers, interpreter exit waits
+for pending calls while the mailbox is open. The receive thread
 hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
 
 ```python
@@ -256,7 +263,11 @@ from 1 s doubling to 60 s with full jitter, `updating` backoff from 60 s doublin
 20% jitter, 2 s for `close()`, and 3 attempts per send or ack. Every time must be a finite number
 above 0, the read batch 1 to 100 and the attempts at least 1, or `Timing` raises `Invalid`.
 
-Calls on `Mailbox` and `AsyncMailbox` can exceed their transport timeouts:
+The timeout for `check()`, like the timeout for `redeem()`, is a single deadline for
+the whole request, including name resolution and reading the response. If it expires, the
+caller gets `Offline` even if the resolver is still running.
+
+Other calls on `Mailbox` and `AsyncMailbox` can exceed their transport timeouts:
 
 - The 10 s (and the wait's 55 s) is a timeout per socket operation, not per request: it bounds the
   TCP connect, the TLS handshake and each send or receive on the socket. A server that answers

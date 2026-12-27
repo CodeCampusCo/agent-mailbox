@@ -14,7 +14,7 @@ sys.path.insert(0, PYTHON)
 sys.path.append(os.path.join(ROOT, "tests"))  # fake_mailbox
 
 import agent_mailbox_client as amc  # noqa: E402
-from fake_mailbox import FakeMailbox  # noqa: E402
+from fake_mailbox import CUT, FakeMailbox, Fault  # noqa: E402
 
 FAST = amc.Timing(wait_timeout=5, request_timeout=5, offline_base=0.05, offline_cap=0.2,
                   updating_base=0.1, updating_cap=0.3, close_timeout=2)
@@ -116,3 +116,10 @@ class FakeCase(unittest.TestCase):
 
     def calls(self, route):
         return sum(1 for _, path, _ in list(self.fake.calls) if path == "/api/" + route)
+
+    def check_outcome(self, outcome, check_id="fixture-check"):
+        self.fake.check_responses.append({"check": None} if outcome is None else
+                                         {"check": outcome, "check_id": check_id})
+
+    def check_failure(self, status=None, code=None, message=None):
+        self.fake.check_responses.append(CUT if status is None else Fault(status, code, message))

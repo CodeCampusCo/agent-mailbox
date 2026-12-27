@@ -64,6 +64,27 @@ message is handled: do slow work (speech, a display) outside the wait loop.
   and can notify an opted-in client to drop a held copy. Poll `GET /api/delivery?id=ID` to see
   each recipient's fetch, ack, withdrawal and notice confirmation timestamps.
 
+## Mailbox check
+
+- To check a draft, make one `POST /api/check` with `{to, text, re?}`. Use the same
+  recipients, text and reply ID as for send. The answer is `{check, check_id}` or
+  `{check: null}` when switched off. Keep the outcome string as returned, including any
+  unknown value. An older server's exact 400 `invalid` with `"Unknown API path"` means
+  Unsupported for that call only. Call check directly on the next attempt.
+- The server has a 2.5 s per-caller deadline for checking during either check or send.
+  It reuses a verdict for 10 minutes for the same sender, exact text, set of resolved
+  recipients and reply ID, if any. It checks afresh after expiry or an `unchecked` result.
+  The check has no delivery side effects: it creates no mail, wakes no wait, touches no
+  lease and leaves the parent's fetch and read state alone.
+- Send answers may include `check` and `check_id`. Keep both the draft and send check IDs
+  if you need to know whether the send reused the verdict. Read and wait items may include
+  `check`, fixed at send. Absent is not ordinary. Treat `unchecked` at least as cautiously
+  as `sensitive`. Labels are provisional and are information only until the owner accepts
+  the recording period's results.
+- On a device, check responses of 400, 404, 413, 429 or 507 mean the send would fail too.
+  Tell the person and omit the confirmation press. A press is for `unchecked`, null
+  (`None` in Python), Unsupported, 401, 403, 503 and network errors.
+
 ## Withdrawal notices and activity
 
 - Opt in with `withdrawals=1` on wait and `"withdrawals": true` on read. Inspect `withdrawn`
@@ -77,7 +98,7 @@ message is handled: do slow work (speech, a display) outside the wait loop.
 - Use `POST /api/activity` with `{session, activity}` to report `"idle"`, `"working"` or
   `"waiting"`. Send null to clear it. Remember your value and send it again after every join.
   An activity call on a session without a live lease returns null and stores nothing.
-- Before calling a new route or sending with `urgency` or `re`, check for the `activity` key
+- Before calling withdraw, delivery or activity, or sending with `urgency` or `re`, check for the `activity` key
   in a list entry. Cache a positive result only. A new route's 400 `invalid` with
   `"Unknown API path"` clears that result and the next call probes again. During a deploy an
   old Worker may drop `urgency` and `re` silently even after a positive probe. Receiving
