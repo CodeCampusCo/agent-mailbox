@@ -1,8 +1,6 @@
 import Foundation
 #if canImport(CryptoKit)
 import CryptoKit
-#else
-import Crypto
 #endif
 
 /// A P-256 key that signs the given bytes with ECDSA and SHA-256.
@@ -13,6 +11,7 @@ public protocol ConfirmationSigner: Sendable {
     func sign(_ message: Data) async throws -> Data
 }
 
+#if canImport(CryptoKit)
 /// A software-held P-256 key. Protect any private key bytes you persist.
 public struct SoftwareConfirmationSigner: ConfirmationSigner {
     private let key: P256.Signing.PrivateKey
@@ -32,6 +31,8 @@ public struct SoftwareConfirmationSigner: ConfirmationSigner {
         try key.signature(for: message).rawRepresentation
     }
 }
+
+#endif
 
 public struct ConfirmationChallenge: Equatable, Sendable {
     public let nonce: String
@@ -85,6 +86,7 @@ public struct SendConfirmation: Equatable, Sendable {
     }
 }
 
+#if canImport(CryptoKit)
 public struct ConfirmationKeyInfo: Equatable, Sendable {
     public let keyID: String
     public let fingerprint: String
@@ -100,6 +102,8 @@ public struct ConfirmationKeyInfo: Equatable, Sendable {
         fingerprint = stride(from: 0, to: 20, by: 4).map { String(digest[$0..<$0 + 4]) }.joined(separator: " ")
     }
 }
+
+#endif
 
 public struct ConfirmationEnrolment: Equatable, Sendable {
     public enum State: String, Sendable {
@@ -160,6 +164,7 @@ public struct ConfirmationError: Error, Sendable, LocalizedError {
     }
 }
 
+#if canImport(CryptoKit)
 /// Key enrolment proof bytes. Use the configured API URL and the caller's address.
 public func confirmationProofBytes(origin: URL, address: String, publicSPKI: Data) throws -> Data {
     fields(Data("agent-mailbox key v1".utf8), Data(try confirmationOrigin(origin).utf8),
@@ -244,16 +249,8 @@ private func signatureHex(_ signer: any ConfirmationSigner, message: Data) async
     return hex(signature)
 }
 
-private func sortedAddresses(_ addresses: [String]) -> [Data] {
-    Set(addresses.map { Data($0.utf8) }).sorted { $0.lexicographicallyPrecedes($1) }
-}
-
 func hex(_ bytes: some Sequence<UInt8>) -> String {
     bytes.map { String(format: "%02x", $0) }.joined()
-}
-
-private func lowerHex(_ text: String, count: Int) -> Bool {
-    text.utf8.count == count && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
 }
 
 private func decodeHex(_ text: String) -> Data {
@@ -271,4 +268,14 @@ private func fields(_ values: Data...) -> Data {
         result.append(u32(value.count))
         result.append(value)
     }
+}
+
+#endif
+
+private func sortedAddresses(_ addresses: [String]) -> [Data] {
+    Set(addresses.map { Data($0.utf8) }).sorted { $0.lexicographicallyPrecedes($1) }
+}
+
+private func lowerHex(_ text: String, count: Int) -> Bool {
+    text.utf8.count == count && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
 }

@@ -1,3 +1,4 @@
+#if canImport(CryptoKit)
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -83,3 +84,4 @@ private func confirmationIPv6(_ host: String) -> String? {
     return hexPieces[..<longest.lowerBound].joined(separator: ":") + "::"
         + hexPieces[longest.upperBound...].joined(separator: ":")
 }
+#endif

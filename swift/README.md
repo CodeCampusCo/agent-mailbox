@@ -5,7 +5,7 @@ service. It logs in once with a code from the server's web page, then sends, lis
 acks mail on its own.
 
 - Swift 5.10 or later (swift-tools-version 5.10), macOS 14 or later.
-- Foundation and `URLSession` for HTTP. Confirmation uses CryptoKit on macOS and Swift Crypto on Linux.
+- No third-party dependencies. Uses Foundation and `URLSession` for HTTP, and Apple frameworks for signing.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md).

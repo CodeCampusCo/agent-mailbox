@@ -1,10 +1,7 @@
-import Foundation
-import XCTest
 #if canImport(CryptoKit)
 import CryptoKit
-#else
-import Crypto
-#endif
+import Foundation
+import XCTest
 @testable import AgentMailboxClient
 
 private func bytes(_ hex: String) -> Data {
@@ -285,3 +282,4 @@ final class ConfirmationCallTests: FakeCase {
         XCTAssertEqual(enrolled.state, .pending)
     }
 }
+#endif
