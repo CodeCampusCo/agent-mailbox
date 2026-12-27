@@ -195,6 +195,8 @@ Its `rawValue` preserves unfamiliar labels. When checks are switched off, a succ
 `CheckResult` has nil for both fields. A send result can carry `check` and `checkID` for
 the recorded verdict. Received messages can carry `check`. Absent is not ordinary.
 Treat `.unchecked` at least as cautiously as `.sensitive`.
+On a device, a check that returns `invalid` with HTTP 400 or `refused` with HTTP 404,
+413, 429 or 507 means the send would also fail. Tell the person and skip the confirmation press.
 
 ### Withdrawal notices
 
@@ -238,7 +240,7 @@ is final: after it no request leaves, and every call that would make one throws 
 not suspend, so cancelling its caller cannot cut it short. A `Mailbox` released with no loop
 running closes itself.
 
-Cancelling the task that awaits `redeem`, `send`, `list`, `read` or `ack` ends its request and the
+Cancelling the task that awaits `redeem`, `send`, `check`, `list`, `read` or `ack` ends its request and the
 call throws `CancellationError`.
 
 ### More than 100 fetched, unread messages
