@@ -35,12 +35,17 @@ final class CheckTests: FakeCase {
         // Seed the positive capability cache through a send that uses urgency.
         _ = try await mailbox.send(to: ["one"], text: "First message", urgency: .urgent)
         let probes = try fake.calls("list")
-        try fake.command("check_next", ["status": 400, "code": "invalid", "message": "Unknown API path"])
+        try fake.set("old_server", true)
+        try fake.command("check_next", ["response": label])
         let error = await assertKind(.unsupported) {
             _ = try await mailbox.check(to: ["one"], text: "Draft")
         }
         XCTAssertEqual(error?.status, 400)
         XCTAssertEqual(error?.code, "invalid")
+        try fake.set("old_server", false)
+        let switchedOff = try await mailbox.check(to: ["one"], text: "Draft")
+        XCTAssertNil(switchedOff.check)
+        XCTAssertNil(switchedOff.checkID)
         try fake.command("check_next", ["response": label])
         let result = try await mailbox.check(to: ["one"], text: "Draft")
         XCTAssertEqual(result.check, .sensitive)
@@ -52,6 +57,7 @@ final class CheckTests: FakeCase {
     func testHTTPErrorMappingMakesOneAttempt() async throws {
         let mailbox = try await box()
         let failures: [(Int, String, String, MailboxError.Kind)] = [
+            (400, "invalid", "Unknown API path", .unsupported),
             (400, "invalid", "Unknown API path.", .invalid),
             (400, "invalid", "Invalid text", .invalid),
             (400, "other", "Unknown API path", .invalid),
@@ -84,7 +90,8 @@ final class CheckTests: FakeCase {
         ]
         for response in responses {
             try fake.command("check_next", ["response": response])
-            _ = await assertKind(.offline) { _ = try await mailbox.check(to: ["one"], text: "Draft") }
+            let error = await assertKind(.offline) { _ = try await mailbox.check(to: ["one"], text: "Draft") }
+            XCTAssertEqual(error?.message, MailboxError.unreadable.message, "\(response)")
         }
         XCTAssertEqual(try fake.calls("check"), responses.count)
     }

@@ -46,9 +46,10 @@ class SwiftFakeMailbox(FakeMailbox):
             self.stall_mark = False
             self.calls.append((method, path, json.loads(args)))
             return STALL
+        # Reserve the fixture for this request even if the base fake rejects it.
+        fixture = self.check_fixtures.pop(0) if path == "/api/check" and self.check_fixtures else None
         response = super().call(method, path, args, token)
-        if path == "/api/check" and self.check_fixtures:
-            fixture = self.check_fixtures.pop(0)
+        if fixture is not None:
             # The condition releases the fake's lock so other requests can run during the delay.
             self.wake.wait_for(lambda: not self.running, timeout=fixture.get("delay", 0))
             if fixture.get("disconnect"):

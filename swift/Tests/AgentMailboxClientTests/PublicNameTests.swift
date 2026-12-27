@@ -73,4 +73,11 @@ final class PublicNameTests: XCTestCase {
         XCTAssertEqual(extended.urgency, .urgent)
         XCTAssertEqual(extended.re, basic.id)
     }
+
+    func testMessageInitializerAcceptsCheckOutcome() {
+        let message = AgentMailboxClient.Message(id: "0000000000000001", sender: "one", senderName: nil,
+                                                to: ["two"], sentAt: "", text: "Message", seenBefore: false,
+                                                urgency: .normal, check: .outside)
+        XCTAssertEqual(message.check, .outside)
+    }
 }
