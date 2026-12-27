@@ -222,6 +222,24 @@ class CheckTests(FakeCase):
 
         self.assertEqual(asyncio.run(receive()), [None, "sensitive"])
 
+    def test_empty_message_check_on_read_and_wait(self):
+        sender = self.box()
+        receiver = self.box("one@owner")
+        self.fake.send_check = ("", "fixture-check")
+        sender.send("one", "Empty label")
+
+        with self.subTest(endpoint="read"):
+            message, = receiver.read()["messages"]
+            self.assertIsNone(message.check)
+
+        async def receive():
+            async with amc.AsyncMailbox(receiver.credentials, timing=FAST) as box:
+                async with contextlib.aclosing(box.messages("test")) as inbox:
+                    return await asyncio.wait_for(anext(inbox), 2)
+
+        with self.subTest(endpoint="wait"):
+            self.assertIsNone(asyncio.run(receive()).check)
+
     def test_send_check_fields(self):
         box = self.box()
         off = box.send("one", "Unlabelled")

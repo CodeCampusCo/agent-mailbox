@@ -430,13 +430,14 @@ class Message:
                 or not isinstance(item.get("text"), str)):
             raise Offline("could not read a message in the mailbox server's response")
         name = item.get("from_name")
+        check = item.get("check")
         return cls(item["id"], item["from"], name if isinstance(name, str) else None,
                    tuple(a for a in item["to"] if isinstance(a, str)) if isinstance(item.get("to"), list) else (),
                    item.get("sent_at") if isinstance(item.get("sent_at"), str) else "",
                    item["text"], item.get("seen_before") is True,
                    "urgent" if item.get("urgency") == "urgent" else "normal",
                    item["re"] if _is_id(item.get("re")) else None,
-                   item["check"] if isinstance(item.get("check"), str) else None)
+                   check if isinstance(check, str) and check else None)
 
     def to_json(self):
         return {"id": self.id, "from": self.sender, "from_name": self.sender_name, "to": list(self.to),
