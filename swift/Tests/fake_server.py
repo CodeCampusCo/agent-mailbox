@@ -19,17 +19,21 @@ from http.server import BaseHTTPRequestHandler
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests"))
 
-from fake_mailbox import FakeMailbox, Fault, LocalHTTPServer, STALL  # noqa: E402
+from fake_mailbox import CUT, FakeMailbox, Fault, LocalHTTPServer, STALL  # noqa: E402
 
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
             "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths", "stall_mark",
-            "future_values", "fail_plain_ack"}
+            "future_values", "fail_plain_ack", "send_check"}
 
 
 class SwiftFakeMailbox(FakeMailbox):
     stall_mark = False
     future_values = False
     fail_plain_ack = False
+
+    def __init__(self):
+        super().__init__()
+        self.check_fixtures = []
 
     def call(self, method, path, args, token):
         if self.fail_plain_ack and method == "POST" and path == "/api/mark_read":
@@ -43,6 +47,15 @@ class SwiftFakeMailbox(FakeMailbox):
             self.calls.append((method, path, json.loads(args)))
             return STALL
         response = super().call(method, path, args, token)
+        if path == "/api/check" and self.check_fixtures:
+            fixture = self.check_fixtures.pop(0)
+            # The condition releases the fake's lock so other requests can run during the delay.
+            self.wake.wait_for(lambda: not self.running, timeout=fixture.get("delay", 0))
+            if fixture.get("disconnect"):
+                return CUT
+            if "status" in fixture:
+                raise Fault(fixture["status"], fixture["code"], fixture.get("message"))
+            return fixture.get("response", response)
         if not self.future_values or not isinstance(response, dict):
             return response
         for item in response.get("messages", []) + response.get("pending", []):
@@ -158,6 +171,9 @@ def main():
     replies, silents, floods = {}, {}, []
 
     def command(op, args):
+        if op == "check_next":
+            fake.check_fixtures.append(args)
+            return None
         if op == "register":
             fake.register(args["address"])
             return None
