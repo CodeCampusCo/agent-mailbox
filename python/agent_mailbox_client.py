@@ -532,12 +532,14 @@ class FileConfirmationSigner:
     @classmethod
     def load(cls, path):
         _, serialization, _, _ = _key_modules()
-        with open(os.fspath(path), "rb") as f:
-            try:
+        try:
+            with open(os.fspath(path), "rb") as f:
                 key = serialization.load_pem_private_key(f.read(), password=None)
-            except (ValueError, TypeError):
-                raise Invalid("the confirmation key file must contain an unencrypted P-256 PEM key") from None
-        return cls(key)
+            return cls(key)
+        except MissingCryptoDependency:
+            raise
+        except Exception as error:
+            raise Invalid("could not load an unencrypted P-256 PEM confirmation key") from error
 
     def save(self, path):
         """Atomically write the private key with mode 0600, like Credentials.save()."""

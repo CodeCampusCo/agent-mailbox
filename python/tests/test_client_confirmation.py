@@ -6,6 +6,7 @@ import os
 import stat
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from support import amc, FakeCase, FAST, Fault
@@ -232,6 +233,36 @@ class ConfirmationCalls(FakeCase):
         with self.assertRaises(amc.KeyRevoked) as caught:
             self.box1.enrol_key(loaded)
         self.assertEqual((caught.exception.status, caught.exception.code), (403, "key_revoked"))
+
+    @needs_crypto
+    def test_load_damaged_file_keys(self):
+        signer = amc.FileConfirmationSigner.generate()
+        path = Path(self.tmp) / "confirmation.pem"
+        signer.save(path)
+        original = path.read_bytes()
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+        public_key = serialization.load_der_public_key(signer.public_spki)
+        message = b"file key load test"
+        for index, byte in enumerate(original):
+            for bit in range(8):
+                with self.subTest(index=index, bit=bit):
+                    path.write_bytes(original[:index] + bytes([byte ^ (1 << bit)]) + original[index + 1:])
+                    try:
+                        loaded = amc.FileConfirmationSigner.load(path)
+                    except amc.Invalid as error:
+                        self.assertIsNotNone(error.__cause__)
+                        continue
+                    self.assertEqual(loaded.public_spki, signer.public_spki)
+                    raw = loaded.sign(message)
+                    der = utils.encode_dss_signature(int.from_bytes(raw[:32], "big"),
+                                                     int.from_bytes(raw[32:], "big"))
+                    public_key.verify(der, message, ec.ECDSA(hashes.SHA256()))
+        path.unlink()
+        with self.assertRaises(amc.Invalid) as caught:
+            amc.FileConfirmationSigner.load(path)
+        self.assertIsInstance(caught.exception.__cause__, FileNotFoundError)
 
     @needs_crypto
     def test_old_server_enrolment_is_not_latched(self):
