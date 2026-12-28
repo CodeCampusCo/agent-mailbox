@@ -238,7 +238,11 @@ final class Transport: @unchecked Sendable {
             }
             return object
         }
-        throw mailboxError(status: status, body: object, route: request.route, secrets: request.secrets)
+        let error = mailboxError(status: status, body: object, route: request.route, secrets: request.secrets)
+        if let confirmation = ConfirmationError(status: status, code: error.code, body: object, route: request.route) {
+            throw confirmation
+        }
+        throw error
     }
 
     private func perform(_ request: URLRequest, handle: RequestHandle) async throws -> (Data, HTTPURLResponse) {

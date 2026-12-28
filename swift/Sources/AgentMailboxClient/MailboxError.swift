@@ -1,6 +1,6 @@
 import Foundation
 
-/// Every error this client throws. It never carries a token, a code or message text.
+/// An error from a mailbox call. It never carries a token or message text.
 ///
 /// Match on `kind`: `catch let error as MailboxError where error.kind == .revoked { ... }`.
 public struct MailboxError: Error, Sendable, CustomStringConvertible, LocalizedError {
@@ -92,7 +92,7 @@ func mailboxError(status: Int, body: [String: Any]?, route: String, secrets: [St
         return MailboxError(.updating, "the mailbox server is updating; try again in a few minutes",
                             status: status, code: code)
     case 400 where code == "invalid" && body?["message"] as? String == "Unknown API path"
-        && ["withdraw", "activity", "delivery", "check"].contains(route):
+        && ["withdraw", "activity", "delivery", "check", "confirm_key"].contains(route):
         return MailboxError(.unsupported, MailboxError.unsupported.message, status: status, code: code)
     case 400:
         return MailboxError(.invalid, "the mailbox server refused the request as invalid (\(detail))",

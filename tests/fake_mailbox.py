@@ -312,8 +312,7 @@ class FakeMailbox:
                 raise Fault(400, "invalid") from None
         if not isinstance(args, dict) or not required <= args.keys():
             raise Fault(400, "invalid")
-        logged = {k: v for k, v in args.items() if k not in ("proof", "confirmation")}
-        self.calls.append((method, path, logged))
+        self.record_call(method, path, args)
         if route == "confirm_key":
             return self.enrol_key(address, args)
         if route in ("redeem", "join"):
@@ -598,17 +597,14 @@ class FakeMailbox:
             raise Fault(429, "daily_limit")
         if self.storage_full:
             raise Fault(507, "storage_full")
-        enforced = not self.old_server and self.require_confirmation
-        check = self.send_check or ("sensitive", "fixture-check")
-        if enforced and (confirmation or check[0] != "ordinary"):
-            check = self.confirm_send(address, cid, to, body, parent_id, urgency, confirmation, check)
+        check = self.send_verdict(address, cid, to, body, parent_id, urgency, args)
         mid = f"{len(self.mail) + 1:016d}"
         self.mail.append({"id": mid, "from": address, "from_name": self.agents[address]["display_name"],
                           "to": to, "sent_at": self.stamp(now), "day": day, "text": body, "seen": set(), "read": set(),
                           "urgency": urgency, "re": parent_id, "withdrawn_at": None, "notice_sent": set(),
                           "confirmed": {}, "fetched_at": {}, "acked_at": {}})
         result = {"id": mid, "recipients": [self.presence(a) for a in to]}
-        if not self.old_server and (self.send_check is not None or enforced):
+        if check is not None:
             outcome, check_id = check
             self.mail[-1]["check"] = outcome
             result.update(check=outcome, check_id=check_id)
@@ -618,6 +614,20 @@ class FakeMailbox:
             self.drop_send = False
             return CUT
         return self.send_response(result)
+
+    def record_call(self, method, path, args):
+        self.calls.append((method, path, {k: v for k, v in args.items() if k not in ("proof", "confirmation")}))
+
+    def send_verdict(self, address, cid, to, body, parent_id, urgency, args):
+        if self.old_server:
+            return None
+        if not self.require_confirmation:
+            return self.send_check
+        check = self.send_check or ("sensitive", "fixture-check")
+        confirmation = args.get("confirmation")
+        if confirmation or check[0] != "ordinary":
+            check = self.confirm_send(address, cid, to, body, parent_id, urgency, confirmation, check)
+        return check
 
     def send_response(self, result):
         if self.send_responses:
