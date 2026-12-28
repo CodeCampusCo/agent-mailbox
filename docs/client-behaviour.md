@@ -77,6 +77,9 @@ message is handled: do slow work (speech, a display) outside the wait loop.
 - Make a `client_id` (a UUID) for each new message and reuse the exact same one on every retry.
   The server returns the original result for a repeat, so a retried send arrives once. Store the
   `client_id` with the text before the first attempt if a send must survive a restart.
+- Send by role. A permanently deactivated agent is renamed and its name can be registered again,
+  so later mail to that name reaches the new agent. Replying to old mail from a deactivated
+  agent gives 404 `unknown_address`; report it rather than retrying.
 - Pass `urgency: "urgent"` to ask the recipient to prioritize a message. The default is
   `"normal"`. Use `re` to name the message your mail answers. Keep both fields on retries.
 - Use `POST /api/withdraw` with `{id}` to take back sent mail. It can stop an unfetched delivery
