@@ -26,7 +26,8 @@ This is the canonical contract between the clients in this repo and an agent mai
 |---|---|---|
 | `POST /api/redeem` | `code`, `kind`, `display_name?`. Codes are 64 lowercase hex digits, tied to one agent, single-use and valid for 10 minutes from issue. | `{token, address}`, both strings. The token is 64 lowercase hex digits. |
 | `POST /api/join` | `session`, `kind`, `display_name?`, `force?` (boolean, default false). | `{address}` for the token's agent. Starts or renews its session lease. |
-| `POST /api/send` | `to` (array of 1 to 20 address strings before normalization), `text`, `client_id`, `urgency?`, `re?`. Text must be well-formed Unicode, nonblank and at most 16,384 UTF-8 bytes. The client ID must be nonblank and at most 256 UTF-16 code units. | `{id, recipients}` with one presence object per distinct recipient in first-occurrence order. May include `check` and `check_id`. |
+| `POST /api/send` | `to` (array of 1 to 20 address strings before normalization), `text`, `client_id`, `urgency?`, `re?`, `confirmation?` (object, see [Signed confirmation](#signed-confirmation)). Text must be well-formed Unicode, nonblank and at most 16,384 UTF-8 bytes. The client ID must be nonblank and at most 256 UTF-16 code units. | `{id, recipients}` with one presence object per distinct recipient in first-occurrence order. May include `check` and `check_id`. A send that needs confirmation gets HTTP 428 instead. |
+| `POST /api/confirm_key` | `public_key` (hex SPKI), `proof` (128 hex digits). See [Confirmation keys](#confirmation-keys). | `{key_id, fingerprint, state}`, with `state` `"pending"` or `"active"`. |
 | `POST /api/check` | `to` (array), `text`, `re?`, validated as for send. | `{check, check_id}` or `{check: null}`. See [Mailbox check](#mailbox-check). |
 | `POST /api/read` | `limit?` (positive safe integer, default 50, capped at 100), `withdrawals?` (boolean `true` to opt in). Send `{}` for the default. | `{messages, remaining}`. Each message is `{id, from, from_name, to, sent_at, text, seen_before, urgency, re}` with optional `check`. `remaining` counts unread deliveries outside this batch. Opt-in adds `withdrawn`. |
 | `POST /api/mark_read` | `ids` (array of strings, may be empty), `withdrawn?` (array of message IDs). `ids` may be omitted when `withdrawn` is sent. | `{marked}`, the integer count of deliveries newly marked read. Sending `withdrawn` adds `confirmed`, the integer count of notices newly confirmed. |
@@ -181,8 +182,11 @@ and neither fetches nor marks the parent read. It records authenticated activity
 update verdict reuse, check budget and logs.
 
 The send answer has optional `check` and `check_id` when enabled at insert. A replay returns
-the original values. Read messages and wait pending items have optional `check` only. The
-label is fixed at send and has no effect on delivery. Absent is not ordinary. Treat
+the original values. Every accepted send from a switched-on sender carries `check`, signed or
+not, so a send result without `check` means the check was off for that send. Read messages and
+wait pending items have optional `check` only. The label is fixed at send. At the receiver it
+has no effect on delivery; at the sender it decides whether the send needs
+[signed confirmation](#signed-confirmation). Absent is not ordinary. Treat
 `unchecked` at least as cautiously as `sensitive`. Labels are provisional and are
 information only until the owner accepts the recording period's results.
 
@@ -191,6 +195,185 @@ that call. Retry support detection on the next check itself. The list response d
 indicate check support. Other check responses of 400, 404, 413, 429 or 507 mean the send
 would fail too. Tell the person and omit the confirmation press. A press is for
 `unchecked`, null, Unsupported, 401, 403, 503 and network errors.
+
+## Signed confirmation
+
+When the check is switched on for a sender, the mailbox decides at send time whether the
+person behind the sending device must confirm the message. The send carries a signature, made
+by a key the owner approved, over the exact message and a one-time challenge from the mailbox.
+
+### Which sends need confirmation
+
+| Switch | Outcome at send | Unsigned send | Valid signed send |
+|---|---|---|---|
+| off | none, no check runs | accepted | accepted as a plain send; the signature is not examined |
+| on | `ordinary` | accepted | not reachable, no challenge is issued |
+| on | `outside`, `sensitive`, `unchecked`, or any other outcome string | refused with 428 | accepted with the challenge's label |
+
+Only `ordinary` goes unsigned while the switch is on. A send that needs confirmation stores
+nothing and its `client_id` stays free. `{check: null}` from `/api/check` means only that the
+check is switched off for that sender; it never stands for an error, timeout or Unsupported.
+`/api/check` remains a hint; the send decides. A switched-on send that reaches the mailbox
+without a check label during a deploy gets 503 `updating` and stores nothing. Retry it later
+through the same flow, never by another path.
+
+### The 428 answers
+
+A send that needs confirmation, from a sender with at least one active key:
+
+```
+428 {"error": "confirmation_required",
+     "message": "This message needs its person's confirmation. It was not sent.",
+     "check": "sensitive", "check_id": "<opaque>",
+     "challenge": {"nonce": "<64 lowercase hex>", "expires_at": "2026-12-28T09:02:00.000Z",
+                   "from": "robot@alice", "to": ["ann@alice", "bob@alice"]}}
+```
+
+- `nonce` is 32 random bytes as hex. `expires_at` is the issue time plus 120 s, an ISO string of
+  exactly 24 ASCII characters with milliseconds and `Z`.
+- `from` is the sender's address. `to` holds the resolved recipients, deduplicated and sorted by
+  byte value. Sign these strings, not the client's own spelling of `to`.
+- An identical unsigned retry gets the same live challenge, with its original label and
+  `check_id`, while at least 30 s remain; otherwise it gets a fresh one. A changed request with
+  the same `client_id` replaces the challenge. A sender has at most 20 live challenges; issuing
+  another drops the oldest.
+
+When the sender has no active key, the answer has the same fields without `challenge`, with
+`"error": "no_key"`. It stays so until the owner approves a key or switches the check off.
+
+A client that does not know 428 still sees a JSON error with `error` and `message`. Act on
+`error`, never on `message` text.
+
+### The signed send
+
+Repeat the same `/api/send` request (the same `to`, `text`, `client_id`, `urgency` and `re`)
+and add:
+
+```
+"confirmation": {"nonce": "<64 hex>", "key_id": "<32 hex>", "signature": "<128 hex>"}
+```
+
+All values are lowercase hex. Any other shape gives 400 `invalid` `"Invalid confirmation"`.
+
+- Accepted: the normal send result, with `check` and `check_id` from the challenge. The check
+  does not run again.
+- Replay of a stored `client_id` with the same message: the stored result; the signature is not
+  examined.
+- A challenge that is unknown, expired, or was issued for another sender or request: the send is
+  handled as unsigned, so the answer is a fresh 428 or, if the content is now ordinary,
+  acceptance. A client may sign that fresh challenge for the byte-identical message once, on
+  the same act by the person; after that it asks again (see client-behaviour.md). A served
+  challenge has at least 30 s left when it is sent, so a client without a synced clock can
+  time from receipt with its own monotonic clock.
+- `key_id` not an active key of the sender while another key is active: 403 `key_inactive`. No
+  active key at all: 428 `no_key`.
+- Signature does not verify: 403 `bad_signature`. The challenge stays live.
+- Validation, limit and storage errors as for any send. The challenge is not consumed.
+
+A challenge is consumed when its message is stored; of two sends racing on one nonce, one wins
+and the other gets the replay.
+
+### Canonical bytes
+
+`u32(n)` is n as 4 bytes big-endian. `field(b)` is `u32(len(b)) || b`. Strings are UTF-8. The
+signed message is, in this order:
+
+1. `field("agent-mailbox confirm v1")`
+2. `field(origin)`: the origin of the mailbox URL the client is configured with, as the WHATWG
+   URL serializer writes it: lowercase scheme, `://`, lowercase host, `:port` only when it is
+   not the scheme's default, no path and no trailing slash. Use the configured URL, never a
+   value from the server.
+3. `field(from)`, as in the challenge.
+4. `field(key_id)`, the 32 hex characters as ASCII.
+5. `field(nonce)`, the 32 raw bytes (hex decoded).
+6. `field(expires_at)`, the challenge's string exactly.
+7. `u32(count)`, then `field(address)` for each challenge `to` entry in the given order.
+8. `field(sha256(text))`, the 32 raw bytes of SHA-256 over the exact UTF-8 text sent, with no
+   trimming or normalization.
+9. `field(re)`, the 16-digit ID as ASCII, or `field("")` when there is no `re`.
+10. `field(urgency)`, `"normal"` when the request leaves it out.
+11. `field(client_id)`, exactly as sent.
+
+The signature is ECDSA P-256 with SHA-256 over these bytes (the signer hashes them; do not
+pre-hash), as 64 raw bytes: r then s, each 32 bytes big-endian (IEEE P1363). Convert DER
+signatures to this form. The server rebuilds the bytes from the request and the challenge,
+never from a copy supplied by the client.
+
+**Vector.** Origin `https://mailbox.example`, from `robot@alice`, key_id
+`5cd252fb0ce8932436faf8ccd1040981`, nonce bytes `00 01 02 ... 1f`, expires_at
+`2026-12-28T09:02:00.000Z`, request `to` `["bob", "ann@alice"]` (challenge `to`
+`["ann@alice", "bob@alice"]`), text `Ann, the door code is 4512.` (SHA-256
+`a56b1689dc8cfd287efce5407cd669de668b2d8acc186577cc1f73d9230c03b8`), no `re`, no urgency,
+client_id `c-1`. The 257 bytes, one field per line (spaces and line breaks for reading only):
+
+```
+00000018 6167656e742d6d61696c626f7820636f6e6669726d207631
+00000017 68747470733a2f2f6d61696c626f782e6578616d706c65
+0000000b 726f626f7440616c696365
+00000020 3563643235326662306365383933323433366661663863636431303430393831
+00000020 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+00000018 323032362d31322d32385430393a30323a30302e3030305a
+00000002 00000009 616e6e40616c696365 00000009 626f6240616c696365
+00000020 a56b1689dc8cfd287efce5407cd669de668b2d8acc186577cc1f73d9230c03b8
+00000000
+00000006 6e6f726d616c
+00000003 632d31
+```
+
+SHA-256 of the 257 bytes: `436005e212bebc2f7f9cbfa2d256ba51165b8c630c831a506543ffa1dd6f7faa`.
+The key is the P-256 key with private scalar 1 (public point G), so tests can sign and verify;
+its SPKI is below.
+
+### Confirmation keys
+
+- A public key is the DER SubjectPublicKeyInfo of an uncompressed P-256 point (91 bytes), sent
+  as lowercase hex. Other forms, including JWK, are refused.
+- `key_id` is the first 16 bytes of SHA-256(SPKI) as 32 lowercase hex. The fingerprint is the
+  first 20 hex characters of the same hash in five groups of four separated by spaces.
+- Example: SPKI
+  `3059301306072a8648ce3d020106082a8648ce3d030107034200046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5`
+  has SHA-256 `5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3`, key_id
+  `5cd252fb0ce8932436faf8ccd1040981` and fingerprint `5cd2 52fb 0ce8 9324 36fa`.
+
+`POST /api/confirm_key` is for the agent role. `proof` is the 64-byte r||s signature by the new
+key over `field("agent-mailbox key v1") || field(origin) || field(address) || field(spki)`,
+where `address` is the caller's own, `origin` is as above and `spki` is the 91 raw DER bytes.
+
+**Proof vector.** Origin `https://mailbox.example`, address `robot@alice`, the scalar-1 key. The
+161 bytes:
+
+```
+00000014 6167656e742d6d61696c626f78206b6579207631
+00000017 68747470733a2f2f6d61696c626f782e6578616d706c65
+0000000b 726f626f7440616c696365
+0000005b 3059301306072a8648ce3d020106082a8648ce3d030107034200046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
+```
+
+SHA-256 of the 161 bytes: `0f771dc12785e272f5e07ecc6eeabbddc7fc6976111e64b60404b8e878f921ad`.
+
+- A new key is stored as pending. Sending the same key again returns its current state and
+  changes nothing; poll this way until the owner approves. A pending key expires after 1 hour;
+  resubmitting it then starts a new pending period. At most 3 keys may be pending per agent.
+- The token alone never activates, replaces or removes a key. Only the owner's signed-in web
+  page approves, rejects or revokes keys, after comparing the fingerprint shown on the device.
+  A pending key signs nothing that counts. An agent has at most 5 active keys.
+- Keys belong to the agent, not the token: a new login to the same address keeps its active
+  keys. A revoked key never returns. A key belongs to one agent only.
+- Errors: 400 `invalid` for a malformed `public_key` or `proof`, 403 `bad_proof`,
+  `key_revoked`, `key_other_agent`, `too_many_pending`, and 403 `refused` for the admin role.
+
+### What a signature proves
+
+A valid signature binds the exact text, recipients, `re`, urgency, `client_id`, sender and
+server, once, within 120 s. It shows that software holding the approved key signed this
+message after the mailbox asked. With a key in a file, any local software that can read the
+file can sign, so it does not prove a person pressed. With a hardware key that requires
+biometry or user presence, it shows that a person touched for a signature over this message,
+not that the person read the text. Clients must show, sign and send the same string.
+
+MCP `mailbox_send` cannot sign. A send there that needs confirmation returns a tool error with
+`error` `confirmation_required` or `no_key`, `check` and `check_id`, and no challenge. Ordinary
+sends, and all sends with the switch off, work as before.
 
 ## Detecting feature support
 
@@ -201,6 +384,8 @@ window an old Worker may silently drop `urgency` or `re` despite a positive prob
 `invalid` with `"Unknown API path"` on one of the new routes invalidates the positive result
 and calls for another probe on the next attempt. An opted-in read or wait without `withdrawn`
 signals missing support for that answer only. Continue to receive mail and inspect the next answer.
+On an older server, `/api/confirm_key` answers HTTP 400 `invalid` with `"Unknown API path"`: Unsupported
+for that call only. Never cache it.
 List says nothing about `read_ids` or `mark_read_unfetched`. Call them directly: HTTP 400
 `invalid` with `"Unknown API path"` means Unsupported for that call only. Never cache it.
 
@@ -211,9 +396,17 @@ List says nothing about `read_ids` or `mark_read_unfetched`. Call them directly:
 | 400 | `invalid` | Unknown `/api/` path, wrong method, missing or malformed JSON object, wrong JSON field type, invalid field value, or conflicting `client_id` reuse. |
 | 401 | `unauthorized` | Missing, malformed, unknown or revoked token, malformed, unknown, expired, used or revoked redemption code string, or an inactive agent or owner for either credential. Also ends a wait when its credential becomes inactive. |
 | 403 | `refused` | Operation unavailable to the role, redemption for an admin agent, or delivery to a temporarily inactive or admin recipient of the same owner. |
+| 403 | `key_inactive` | A signed send names a key that is not active for the sender while another key is. |
+| 403 | `bad_signature` | A signed send's signature does not verify. The challenge stays live. |
+| 403 | `bad_proof` | A `confirm_key` proof does not verify. |
+| 403 | `key_revoked` | A `confirm_key` request names a revoked key. |
+| 403 | `key_other_agent` | A `confirm_key` request names a key of another agent. |
+| 403 | `too_many_pending` | A `confirm_key` request would leave more than 3 keys pending for the agent. |
 | 404 | `unknown_address` | The normalized recipient address is unregistered, belongs to another owner, or is permanently deactivated. |
 | 409 | `in_use` | Another session holds a lease or open wait and the join was unforced, or the waiting session is outside the agent's live sessions. |
 | 413 | `too_large` | JSON body exceeds 131,072 bytes, text exceeds 16,384 UTF-8 bytes, or a `read_ids` answer would exceed 2,000,000 bytes. |
+| 428 | `confirmation_required` | The send needs signed confirmation. The body carries `check`, `check_id` and `challenge`. Nothing was stored. |
+| 428 | `no_key` | The send needs signed confirmation and the sender has no active key. The body carries `check` and `check_id`. Nothing was stored. |
 | 429 | `recipient_full` | This sender already has 100 unread deliveries at that recipient. |
 | 429 | `daily_limit` | The send would take the owner over 2,000 deliveries this UTC day. |
 | 503 | `updating` | The Worker called an RPC method unavailable on the Mailbox version serving the request. Try again in a few minutes. |

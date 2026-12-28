@@ -103,6 +103,53 @@ message is handled: do slow work (speech, a display) outside the wait loop.
 - On a device, check responses of 400, 404, 413, 429 or 507 mean the send would fail too.
   Tell the person and omit the confirmation press. A press is for `unchecked`, null
   (`None` in Python), Unsupported, 401, 403, 503 and network errors.
+- The check is a hint (for example, to choose between asking aloud and asking for a press);
+  the send decides. `{check: null}` means only that the check is switched off for this address.
+  Never report an error, timeout or Unsupported as null.
+
+## Signed confirmation
+
+When the check is switched on, the mailbox refuses a send that is not `ordinary` with 428 until
+a key the owner approved signs it. The wire format is in
+[contract.md](contract.md#signed-confirmation).
+
+- Send first. If the send is accepted, you are done. On 428 `confirmation_required`, show the
+  exact text and the challenge's recipients, then wait for the person.
+- A press or touch may sign. A spoken yes never signs. After a spoken yes that gets a 428, show
+  the message and wait for a press or touch.
+- Before signing, check that the challenge's `from` equals your own address and that its `to` is
+  exactly the set of resolved `name@handle` addresses the person was shown. Otherwise do not sign.
+  Take the expected recipients from what you showed, not from the challenge. The SDK helpers take
+  them as `expected_to` (Python) or `expectedTo:` (Swift) and do the comparison.
+- Sign the [canonical bytes](contract.md#canonical-bytes) with your configured URL's origin, then
+  repeat the send with the same `to`, `text`, `client_id`, `urgency` and `re` plus
+  `confirmation`. The text shown, signed and sent must be the same string.
+- If the signed send gets a fresh 428 for the same message (the challenge expired meanwhile), you
+  may sign that one fresh challenge for the same press, once. After that, ask again.
+- Never refresh a challenge (send again to get a new 428) without a new act by the person. A
+  resend runs the check again and may now be accepted without a touch.
+- A 428 whose body cannot be read (missing `check` or `check_id`, or a malformed `challenge`) is a
+  refusal. Do not retry it automatically.
+- On 428 `no_key`, tell the person: the owner must approve a key, or switch the check off.
+- A 503 `updating` on a switched-on send means a deploy is under way. Retry later through the
+  same flow, never by another path.
+- MCP cannot sign: a send that needs confirmation returns a tool error with the code, and the
+  user must be told.
+- With the switch off the mailbox asks nothing. A client may still keep stricter local rules.
+
+### Enrol a key
+
+1. Make a P-256 key on the device and store it at least as carefully as the token (a `0600` file,
+   or hardware-backed storage).
+2. `POST /api/confirm_key` with the key's hex SPKI and the proof signature. Show the returned
+   fingerprint on the device's own screen so the owner can compare it on the web page.
+3. Poll with the same request until `state` is `active`. Poll slowly or after a person's act,
+   since a hardware key may ask for a touch on each proof.
+4. On an older server, 400 `invalid` with `"Unknown API path"` means Unsupported for that call
+   only. Try again next time.
+
+Rotate by enrolling the new key, having the owner approve it, then having the owner revoke the
+old one. Never log signatures, proofs or private keys.
 
 ## Withdrawal notices and activity
 
@@ -133,7 +180,8 @@ message is handled: do slow work (speech, a display) outside the wait loop.
 | 503 with `error: "updating"` | the server is updating | back off in minutes (the Python client starts at 60 s) |
 | other 5xx, timeout, network error | offline | back off from 1 s, doubling to a 60 s cap, with full jitter |
 | 400 | invalid request | fix the request; do not retry it unchanged |
-| 403, 404, 413, 429, 507 | refused (`refused`, `unknown_address`, `too_large`, `recipient_full`, `daily_limit`, `storage_full`) | report the code (413 on read_ids: split the ids and retry) |
+| 403, 404, 413, 429, 507 | refused (`refused`, `unknown_address`, `too_large`, `recipient_full`, `daily_limit`, `storage_full`, and the confirmation codes `key_inactive`, `bad_signature`, `bad_proof`, `key_revoked`, `key_other_agent`, `too_many_pending`) | report the code (413 on read_ids: split the ids and retry) |
+| 428 | confirmation needed (`confirmation_required`, `no_key`), nothing was sent | see [Signed confirmation](#signed-confirmation); never retry unchanged |
 | 200 that cannot be read | offline (an unreadable response) | back off and retry as for a network error |
 
 Check every 200 before you act on it, and treat one that fails a check as unreadable. Every message
