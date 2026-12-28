@@ -7,10 +7,17 @@ command, {"op": ..., ...}, and it answers each with one line, {"ok": true, "valu
 exits. Python 3.9 or later, standard library only.
 """
 
+import base64
+import hashlib
 import json
 import os
+import re
+import secrets
+import shutil
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import suppress
@@ -19,23 +26,52 @@ from http.server import BaseHTTPRequestHandler
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests"))
 
-from fake_mailbox import CUT, FakeMailbox, Fault, LocalHTTPServer, STALL  # noqa: E402
+from fake_mailbox import CUT, FakeMailbox, Fault, LocalHTTPServer, STALL, invalid_json_constant  # noqa: E402
+
+OPENSSL_REQUIRED = "openssl is required to verify confirmation signatures in the Swift fake server"
 
 SETTABLE = {"hold", "drop_wait", "cut_waits", "drop_send", "fail_mark", "drop_mark", "updating", "stall_wait",
             "storage_full", "daily_limit", "send_responses", "old_server", "unknown_paths", "stall_mark",
-            "future_values", "fail_plain_ack", "send_check"}
+            "future_values", "fail_plain_ack", "send_check", "require_confirmation", "echo_confirmation_errors"}
 
 
 class SwiftFakeMailbox(FakeMailbox):
     stall_mark = False
     future_values = False
     fail_plain_ack = False
+    require_confirmation = False
+    echo_confirmation_errors = False
 
     def __init__(self):
         super().__init__()
         self.check_fixtures = []
+        self.confirm_keys = {}
+        self.confirm_challenges = {}
 
     def call(self, method, path, args, token):
+        if path == "/api/confirm_key" and not self.old_server and "confirm_key" not in self.unknown_paths:
+            if method != "POST":
+                raise Fault(400, "invalid")
+            if self.updating:
+                raise Fault(503, "updating")
+            address = self.active_address(token)
+            if not address:
+                raise Fault(401, "unauthorized")
+            if self.agents[address]["role"] != "agent":
+                raise Fault(403, "refused")
+            if len(args) > 128 * 1024:
+                raise Fault(413, "too_large")
+            try:
+                body = json.loads(args.decode("utf-8"), parse_constant=invalid_json_constant)
+            except (ValueError, UnicodeError):
+                raise Fault(400, "invalid") from None
+            if not isinstance(body, dict) or not {"public_key", "proof"} <= body.keys():
+                raise Fault(400, "invalid")
+            self.touch(address)
+            self.record_call(method, path, body)
+            if self.echo_confirmation_errors:
+                raise Fault(400, "invalid", "Rejected proof: " + body["proof"])
+            return self.enrol_key(address, body)
         if self.fail_plain_ack and method == "POST" and path == "/api/mark_read":
             body = json.loads(args)
             if "ids" in body and "withdrawn" not in body:
@@ -67,6 +103,136 @@ class SwiftFakeMailbox(FakeMailbox):
             for recipient in response["recipients"]:
                 recipient["outcome"] = "notice_deferred"
         return response
+
+    def record_call(self, method, path, args):
+        super().record_call(method, path, {k: v for k, v in args.items() if k not in ("proof", "confirmation")})
+
+    def send(self, address, args):
+        if not self.old_server and "confirmation" in args:
+            confirmation = args["confirmation"]
+            if (not isinstance(confirmation, dict) or set(confirmation) != {"nonce", "key_id", "signature"}
+                    or not all(self.is_hex(confirmation[k], n) for k, n in (("nonce", 64), ("key_id", 32),
+                                                                          ("signature", 128)))):
+                raise Fault(400, "invalid", "Invalid confirmation")
+            if self.echo_confirmation_errors:
+                raise Fault(400, "invalid", "Rejected signature: " + confirmation["signature"])
+        return super().send(address, args)
+
+    def send_verdict(self, address, cid, to, body, parent_id, urgency, args):
+        verdict = super().send_verdict(address, cid, to, body, parent_id, urgency, args)
+        if self.old_server or not self.require_confirmation:
+            return verdict
+        return self.confirm_send(address, cid, to, body, parent_id, urgency,
+                                 args.get("confirmation"), verdict or ("sensitive", "fixture-check"))
+
+    @staticmethod
+    def signed_fields(*values):
+        fields = (value.encode() if isinstance(value, str) else value for value in values)
+        return b"".join(len(field).to_bytes(4, "big") + field for field in fields)
+
+    @staticmethod
+    def verify_signature(public_key, message, signature):
+        # The test driver has no third-party Python modules. Let the system OpenSSL
+        # verify the independently reconstructed message after converting r||s to DER.
+        def integer(raw):
+            raw = raw.lstrip(b"\0") or b"\0"
+            if raw[0] & 0x80:
+                raw = b"\0" + raw
+            return bytes((2, len(raw))) + raw
+
+        raw = bytes.fromhex(signature)
+        integers = integer(raw[:32]) + integer(raw[32:])
+        der = bytes((0x30, len(integers))) + integers
+        pem = b"-----BEGIN PUBLIC KEY-----\n" + base64.encodebytes(public_key) + b"-----END PUBLIC KEY-----\n"
+        with tempfile.TemporaryDirectory() as directory:
+            key_file = os.path.join(directory, "key.pem")
+            sig_file = os.path.join(directory, "signature.der")
+            with open(key_file, "wb") as file:
+                file.write(pem)
+            with open(sig_file, "wb") as file:
+                file.write(der)
+            try:
+                result = subprocess.run(
+                    ["openssl", "dgst", "-sha256", "-verify", key_file, "-signature", sig_file],
+                    input=message, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=5,
+                )
+            except FileNotFoundError:
+                raise Fault(500, "internal", OPENSSL_REQUIRED) from None
+        return result.returncode == 0
+
+    @staticmethod
+    def is_hex(value, length):
+        return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value) is not None
+
+    def enrol_key(self, address, args):
+        spki, proof = args["public_key"], args["proof"]
+        if not self.is_hex(spki, 182) or not self.is_hex(proof, 128):
+            raise Fault(400, "invalid")
+        public_key = bytes.fromhex(spki)
+        if not public_key.startswith(bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")):
+            raise Fault(400, "invalid")
+        message = self.signed_fields("agent-mailbox key v1", self.url, address, public_key)
+        if not self.verify_signature(public_key, message, proof):
+            raise Fault(403, "bad_proof")
+        digest = hashlib.sha256(public_key).hexdigest()
+        key_id = digest[:32]
+        fingerprint = " ".join(digest[i:i + 4] for i in range(0, 20, 4))
+        now = self.now()
+        expired = [kid for kid, key in self.confirm_keys.items()
+                   if key["address"] == address and key["state"] == "pending" and key["expires"] <= now]
+        for kid in expired:
+            del self.confirm_keys[kid]
+        if key_id in self.confirm_keys:
+            record = self.confirm_keys[key_id]
+            if record["address"] != address:
+                raise Fault(403, "key_other_agent")
+            if record["state"] == "revoked":
+                raise Fault(403, "key_revoked")
+        else:
+            if sum(key["state"] == "pending" and key["address"] == address
+                   for key in self.confirm_keys.values()) >= 3:
+                raise Fault(403, "too_many_pending")
+            record = {"address": address, "state": "pending", "public_key": public_key, "expires": now + 3600}
+            self.confirm_keys[key_id] = record
+        return {"key_id": key_id, "fingerprint": fingerprint, "state": record["state"]}
+
+    def confirm_send(self, address, cid, to, body, parent_id, urgency, confirmation, verdict):
+        active = {key_id: key["public_key"] for key_id, key in self.confirm_keys.items()
+                  if key["address"] == address and key["state"] == "active"}
+        check, check_id = verdict
+        details = {"check": check, "check_id": check_id}
+        key = address, cid
+        recipients = sorted(to)
+        digest = (recipients, hashlib.sha256(body.encode()).digest(), parent_id, urgency)
+        now = self.now()
+        challenge, matched, expires, label = self.confirm_challenges.get(key, (None, None, 0, details))
+        if (confirmation and matched == digest and expires > now
+                and confirmation["nonce"] == challenge["nonce"]):
+            key_id = confirmation["key_id"]
+            if not active:
+                raise Fault(428, "no_key", **label)
+            if key_id not in active:
+                raise Fault(403, "key_inactive")
+            fields = self.signed_fields
+            message = (fields("agent-mailbox confirm v1", self.url, address, key_id,
+                              bytes.fromhex(challenge["nonce"]), challenge["expires_at"])
+                       + len(recipients).to_bytes(4, "big") + fields(*recipients)
+                       + fields(digest[1], parent_id or "", urgency, cid))
+            if not self.verify_signature(active[key_id], message, confirmation["signature"]):
+                raise Fault(403, "bad_signature")
+            del self.confirm_challenges[key]
+            return label["check"], label["check_id"]
+        if check == "ordinary":
+            return verdict
+        if not active:
+            raise Fault(428, "no_key", **details)
+        if matched != digest or expires - now < 30:
+            expires = now + 120
+            challenge = {"nonce": secrets.token_hex(32), "expires_at": self.stamp(expires),
+                         "from": address, "to": recipients}
+            label = details
+            self.confirm_challenges[key] = challenge, digest, expires, label
+        raise Fault(428, "confirmation_required", challenge=challenge, **label)
 
 
 class Reply:
@@ -172,6 +338,13 @@ def main():
     replies, silents, floods = {}, {}, []
 
     def command(op, args):
+        if op == "require_openssl":
+            if shutil.which("openssl") is None:
+                raise RuntimeError(OPENSSL_REQUIRED)
+            return None
+        if op == "confirm_key_state":
+            fake.confirm_keys[args["key_id"]]["state"] = args["state"]
+            return None
         if op == "check_next":
             fake.check_fixtures.append(args)
             return None

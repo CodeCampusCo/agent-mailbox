@@ -13,8 +13,9 @@ from urllib.parse import parse_qs, urlsplit
 
 
 class Fault(Exception):
-    def __init__(self, status, code, message=None):
+    def __init__(self, status, code, message=None, **details):
         self.status, self.code, self.message = status, code, message or code
+        self.details = details
 
 
 def invalid_json_constant(value):
@@ -115,7 +116,7 @@ class FakeMailbox:
                         return
                     status = 200
                 except Fault as e:
-                    status, out = e.status, {"error": e.code, "message": e.message}
+                    status, out = e.status, {"error": e.code, "message": e.message, **e.details}
                 body = out if isinstance(out, bytes) else json.dumps(out).encode()
                 try:
                     self.send_response(status)
@@ -306,7 +307,7 @@ class FakeMailbox:
                 raise Fault(400, "invalid") from None
         if not isinstance(args, dict) or not required <= args.keys():
             raise Fault(400, "invalid")
-        self.calls.append((method, path, args))
+        self.record_call(method, path, args)
         if route in ("redeem", "join"):
             if not isinstance(args["kind"], str) or not self.label(args["kind"]):
                 raise Fault(400, "invalid")
@@ -487,14 +488,15 @@ class FakeMailbox:
             raise Fault(429, "daily_limit")
         if self.storage_full:
             raise Fault(507, "storage_full")
+        check = self.send_verdict(address, cid, to, body, parent_id, urgency, args)
         mid = f"{len(self.mail) + 1:016d}"
         self.mail.append({"id": mid, "from": address, "from_name": self.agents[address]["display_name"],
                           "to": to, "sent_at": self.stamp(now), "day": day, "text": body, "seen": set(), "read": set(),
                           "urgency": urgency, "re": parent_id, "withdrawn_at": None, "notice_sent": set(),
                           "confirmed": {}, "fetched_at": {}, "acked_at": {}})
         result = {"id": mid, "recipients": [self.presence(a) for a in to]}
-        if not self.old_server and self.send_check is not None:
-            outcome, check_id = self.send_check
+        if check is not None:
+            outcome, check_id = check
             self.mail[-1]["check"] = outcome
             result.update(check=outcome, check_id=check_id)
         self.sends[key] = to, body, urgency, parent_id, result
@@ -503,6 +505,12 @@ class FakeMailbox:
             self.drop_send = False
             return CUT
         return self.send_response(result)
+
+    def record_call(self, method, path, args):
+        self.calls.append((method, path, args))
+
+    def send_verdict(self, address, cid, to, body, parent_id, urgency, args):
+        return None if self.old_server else self.send_check
 
     def send_response(self, result):
         if self.send_responses:
