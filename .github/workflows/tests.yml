@@ -22,16 +22,21 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python3 -m unittest discover -s tests -v
   sdk:
-    name: sdk (${{ matrix.python }})
+    name: sdk (${{ matrix.python }}${{ matrix.crypto && ', cryptography' || '' }})
     strategy:
       matrix:
-        python: ["3.11", "3.x"]
+        include:
+          # Without cryptography the client must still import and work; signing tests skip.
+          - {python: "3.11", crypto: false}
+          - {python: "3.x", crypto: true}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - if: matrix.crypto
+        run: python -m pip install cryptography
       # The package tests skip here (no build tool installed); the sdk-package job runs them.
       - run: python -m unittest discover -s tests -v
         working-directory: python

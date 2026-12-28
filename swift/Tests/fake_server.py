@@ -119,7 +119,7 @@ class SwiftFakeMailbox(FakeMailbox):
         return super().send(address, args)
 
     def send_verdict(self, address, cid, to, body, parent_id, urgency, args):
-        verdict = super().send_verdict(address, cid, to, body, parent_id, urgency, args)
+        verdict = None if self.old_server else self.send_check
         if self.old_server or not self.require_confirmation:
             return verdict
         return self.confirm_send(address, cid, to, body, parent_id, urgency,
