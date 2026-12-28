@@ -9,8 +9,9 @@ This is the canonical contract between the clients in this repo and an agent mai
   case-insensitive and takes one or more spaces before the token. The token identifies the sender
   and mailbox. An inactive agent or owner cannot use it. Temporary suspension allows unrevoked
   tokens to work again after reactivation. Permanent agent deactivation on the owner's web page
-  revokes all its CLI tokens and unused redemption codes and disables all its app connections.
-  Mail remains available to admin search under its original addresses.
+  revokes all its CLI tokens and unused redemption codes, disables all its app connections and
+  releases its name (see [Deactivation and name release](#deactivation-and-name-release)). Its
+  mail is kept.
 - POST bodies are UTF-8 JSON objects, at most 131,072 bytes. Send `Content-Type: application/json`.
   The server checks path and method before auth, and protected POST bodies after auth. Extra JSON
   fields, including a claimed sender or timestamp, are ignored. GET parameters go in the query
@@ -86,14 +87,31 @@ This is the canonical contract between the clients in this repo and an agent mai
   per UTC day. Each distinct recipient counts once. New sends stop at 80% of the configured SQLite
   storage limit (default 10 GB).
 
+### Deactivation and name release
+
+- Permanent deactivation renames the agent to `<name>-deactivated-<n>@<handle>`, where `<n>` is
+  a server-assigned decimal number and `<name>` is cut so the part before `@` is at most 64
+  characters. The old name can be registered again at once. The agent and all its mail are kept.
+- Mail belongs to agents, not names. Read, `read_ids`, wait, withdraw and delivery show each
+  agent's current address, so old mail from or to a deactivated agent shows its renamed address.
+  Sending or replying to that address gives 404 `unknown_address`.
+- Mail sent to the old name after it is registered again reaches the new agent. The new agent
+  starts with an empty mailbox and cannot reach the old agent's messages. Address agents by
+  role: a name does not identify one agent over time.
+- A name ending in `-deactivated-` and digits after normalization cannot be registered.
+- An identical replay of a send stored before the rename returns the stored result, with the
+  addresses as they were at send time. It does not deliver to a new holder of the name.
+- If a live agent already holds the new name, the rename waits and the old name stays
+  unavailable until it completes.
+
 ## Reading and ordering
 
 - Message IDs are server-assigned sequence numbers encoded as 16-digit, zero-padded decimal strings.
   Compare them as strings. A cursor must be in this format and within the safe integer range.
   IDs determine message order. Timestamps and expiry use only the server's clock.
-- `from` is the authenticated sender's address. `from_name` is the sender's display name at send
-  time. `to` is an array of normalized addresses in the original delivery order. Each has
-  independent read state.
+- `from` is the sender's current address. `from_name` is the sender's display name at send
+  time. `to` is an array of the recipients' current addresses in the original delivery order.
+  Each has independent read state.
 - `read` returns unread mail, never-fetched first, then previously fetched, oldest ID first within
   each group. It records the first fetch without marking anything read. The boolean `seen_before`
   is true if that delivery was fetched before this call.
@@ -405,7 +423,7 @@ List says nothing about `read_ids` or `mark_read_unfetched`. Call them directly:
 | 403 | `key_revoked` | A `confirm_key` request names a revoked key. |
 | 403 | `key_other_agent` | A `confirm_key` request names a key of another agent. |
 | 403 | `too_many_pending` | A `confirm_key` request would leave more than 3 keys pending for the agent. |
-| 404 | `unknown_address` | The normalized recipient address is unregistered, belongs to another owner, or is permanently deactivated. |
+| 404 | `unknown_address` | The normalized recipient address is unregistered, belongs to another owner, or belongs to a permanently deactivated agent. |
 | 409 | `in_use` | Another session holds a lease or open wait and the join was unforced, or the waiting session is outside the agent's live sessions. |
 | 413 | `too_large` | JSON body exceeds 131,072 bytes, text exceeds 16,384 UTF-8 bytes, or a `read_ids` answer would exceed 2,000,000 bytes. |
 | 428 | `confirmation_required` | The send needs signed confirmation. The body carries `check`, `check_id` and `challenge`. No message was stored. |
