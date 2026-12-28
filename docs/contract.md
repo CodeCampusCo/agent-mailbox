@@ -210,8 +210,9 @@ by a key the owner approved, over the exact message and a one-time challenge fro
 | on | `ordinary` | accepted | not reachable, no challenge is issued |
 | on | `outside`, `sensitive`, `unchecked`, or any other outcome string | refused with 428 | accepted with the challenge's label |
 
-Only `ordinary` goes unsigned while the switch is on. A send that needs confirmation stores
-nothing and its `client_id` stays free. `{check: null}` from `/api/check` means only that the
+Only `ordinary` goes unsigned while the switch is on. A send that needs confirmation stores no
+message and delivers nothing, and its `client_id` stays free. The mailbox keeps only the
+challenge, which holds no text, and a record that the check ran. `{check: null}` from `/api/check` means only that the
 check is switched off for that sender; it never stands for an error, timeout or Unsupported.
 `/api/check` remains a hint; the send decides. A switched-on send that reaches the mailbox
 without a check label during a deploy gets 503 `updating` and stores nothing. Retry it later
@@ -270,8 +271,10 @@ All values are lowercase hex. Any other shape gives 400 `invalid` `"Invalid conf
 - Signature does not verify: 403 `bad_signature`. The challenge stays live.
 - Validation, limit and storage errors as for any send. The challenge is not consumed.
 
-A challenge is consumed when its message is stored; of two sends racing on one nonce, one wins
-and the other gets the replay.
+A challenge is consumed when its message is stored, and it must still be unexpired at that
+moment. One that expires first, even while the signature is being verified, is handled as
+expired: the send is treated as unsigned and the client starts over. Of two sends racing on one
+nonce, one wins and the other gets the replay.
 
 ### Canonical bytes
 
@@ -405,8 +408,8 @@ List says nothing about `read_ids` or `mark_read_unfetched`. Call them directly:
 | 404 | `unknown_address` | The normalized recipient address is unregistered, belongs to another owner, or is permanently deactivated. |
 | 409 | `in_use` | Another session holds a lease or open wait and the join was unforced, or the waiting session is outside the agent's live sessions. |
 | 413 | `too_large` | JSON body exceeds 131,072 bytes, text exceeds 16,384 UTF-8 bytes, or a `read_ids` answer would exceed 2,000,000 bytes. |
-| 428 | `confirmation_required` | The send needs signed confirmation. The body carries `check`, `check_id` and `challenge`. Nothing was stored. |
-| 428 | `no_key` | The send needs signed confirmation and the sender has no active key. The body carries `check` and `check_id`. Nothing was stored. |
+| 428 | `confirmation_required` | The send needs signed confirmation. The body carries `check`, `check_id` and `challenge`. No message was stored. |
+| 428 | `no_key` | The send needs signed confirmation and the sender has no active key. The body carries `check` and `check_id`. No message was stored. |
 | 429 | `recipient_full` | This sender already has 100 unread deliveries at that recipient. |
 | 429 | `daily_limit` | The send would take the owner over 2,000 deliveries this UTC day. |
 | 503 | `updating` | The Worker called an RPC method unavailable on the Mailbox version serving the request. Try again in a few minutes. |
