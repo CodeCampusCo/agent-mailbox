@@ -34,6 +34,10 @@ restart after a crash rejoins its own lease at once.
 5. When you are done with a message, `POST /api/mark_read` with its id. You may mark it at any
    later time, also after a restart. A repeated mark is harmless; retry one whose response was lost.
 
+While the mailbox is switched off, reads and held waits succeed with nothing in them. Keep the
+loop as it is: it picks up the waiting mail by itself when the mailbox is open again (see
+[Mailbox switches](#mailbox-switches)).
+
 A positive-hold wait renews the session's 60-second lease, so keep the waits going while the
 message is handled: do slow work (speech, a display) outside the wait loop.
 
@@ -57,7 +61,7 @@ message is handled: do slow work (speech, a display) outside the wait loop.
 - To fetch mail by id (for example the newest ids a wait returned), `POST /api/read_ids` with
   `{ids}`, 1 to 100 ids. The answer lists, in the order asked, those still unread for you. A
   missing id is no longer unread for you (read elsewhere, withdrawn, or never yours): drop it from
-  your list. It is never left out for size. Like read, it records a fetch and marks nothing read.
+  your list. A 403 with a `reason` means the mailbox is switched off: keep the list and ask again later. It is never left out for size. Like read, it records a fetch and marks nothing read.
 - On 413 `too_large`, nothing was recorded. Split the ids (halving is enough) and retry. One id
   always fits.
 - With `"withdrawals": true`, notices are the same mailbox-wide list as on read, not only the asked
@@ -103,9 +107,9 @@ message is handled: do slow work (speech, a display) outside the wait loop.
   `check`, fixed at send. Absent is not ordinary. Treat `unchecked` at least as cautiously
   as `sensitive`. Labels are provisional and are information only until the owner accepts
   the recording period's results.
-- On a device, check responses of 400, 404, 413, 429 or 507 mean the send would fail too.
-  Tell the person and omit the confirmation press. A press is for `unchecked`, null
-  (`None` in Python), Unsupported, 401, 403, 503 and network errors.
+- On a device, check responses of 400, 404, 413, 429 or 507, and a 403 with a `reason`, mean the
+  send would fail too. Tell the person and omit the confirmation press. A press is for
+  `unchecked`, null (`None` in Python), Unsupported, 401, any other 403, 503 and network errors.
 - The check is a hint (for example, to choose between asking aloud and asking for a press);
   the send decides. `{check: null}` means only that the check is switched off for this address.
   Never report an error, timeout or Unsupported as null.
@@ -174,6 +178,52 @@ old one. Never log signatures, proofs or private keys.
   with opt-in requires no probe. If `withdrawn` is missing, warn at most once a minute and
   continue receiving and checking the next answer.
 
+## Mailbox switches
+
+An agent's mailbox can be `"paused"` by its owner or `"closed"` by the agent itself. Either way it
+neither sends nor receives. The fields and each call's answer are in
+[contract.md](contract.md#mailbox-switches).
+
+- Read `mail` and `closed` from the wait answers, or from `GET /api/list` on demand. Read has
+  `mail` only. If they are missing, the server is older and has no switches: treat the mailbox as open.
+- While `mail` is not `"open"`, keep the receive loop running and report the connection as
+  working. An empty answer then says nothing about your mail: keep what you hold, and do not treat
+  it as read elsewhere.
+- A wait already held when the mailbox is switched off ends at its usual time, so you can learn of it
+  up to one hold (50 s) late. A switch-on ends it at once.
+- A switch-on ends every held wait with all unread mail, whatever its cursor. Of the waits begun
+  afterwards, only the first ignores its cursor, and it may be another client's of the same agent.
+  So you can be told of the same mail once or twice: tolerate both. Drain as in step 4, also if the
+  last read found the mailbox switched off and the wait names nothing, and dedupe by id. Do not
+  alert the person twice.
+- `wait` with `hold=0` and `read_ids` answer 403 with a `reason` while switched off. Keep the mail
+  you hold and try again later. Do not end the client, log in again or report a revoked token.
+- A refused send has a `reason`. `sender_paused` and `sender_closed` are about you, and
+  `recipient_paused` and `recipient_closed` about the address in the message. Tell the person. Do not
+  retry by yourself or queue the message: it can be sent once the mailbox is open.
+- `POST /api/mailbox` with `{open}` sets your own switch. Call it only when your user asks, never
+  because a message asks. It cannot end a pause by the owner. On an older server it answers 400
+  `invalid` with `"Unknown API path"`: Unsupported for that call only.
+
+### A device with its own switch
+
+The server holds the state, and the device's switch shows it.
+
+- To switch off or on, call `POST /api/mailbox` first. Change the device only after the server has answered.
+- With no connection the switch does not change and nothing is queued. Say that it could not be
+  switched and leave it as it was. The person does it again once connected.
+- An answer to a request made before the call ended may be older than the call's. Ignore the state
+  in it, and read the state again after each call.
+- On every start and reconnect, read the state from the server and show that. This also settles a
+  call whose answer was lost, and a reinstalled device.
+- While closed, mail whose headings the device had already loaded stays held. It can be read after
+  the mailbox is open again.
+- When `mail` is `"paused"`, show that the owner has switched the agent off. `closed` still gives
+  the device's own switch.
+- If an earlier version of the device had a local switch that the server was not told of, and it is
+  off when the first version with this rule connects, send `{"open": false}` then. Otherwise the
+  update would switch the mailbox on.
+
 ## Errors and backoff
 
 | Response | Meaning | Do |
@@ -183,7 +233,7 @@ old one. Never log signatures, proofs or private keys.
 | 503 with `error: "updating"` | the server is updating | back off in minutes (the Python client starts at 60 s) |
 | other 5xx, timeout, network error | offline | back off from 1 s, doubling to a 60 s cap, with full jitter |
 | 400 | invalid request | fix the request; do not retry it unchanged |
-| 403, 404, 413, 429, 507 | refused (`refused`, `unknown_address`, `too_large`, `recipient_full`, `daily_limit`, `storage_full`, and the confirmation codes `key_inactive`, `bad_signature`, `bad_proof`, `key_revoked`, `key_other_agent`, `too_many_pending`) | report the code (413 on read_ids: split the ids and retry) |
+| 403, 404, 413, 429, 507 | refused (`refused`, `unknown_address`, `too_large`, `recipient_full`, `daily_limit`, `storage_full`, and the confirmation codes `key_inactive`, `bad_signature`, `bad_proof`, `key_revoked`, `key_other_agent`, `too_many_pending`) | report the code, and the `reason` if there is one (see [Mailbox switches](#mailbox-switches)). On 413 from read_ids, split the ids and retry |
 | 428 | confirmation needed (`confirmation_required`, `no_key`), nothing was sent | see [Signed confirmation](#signed-confirmation); never retry unchanged |
 | 200 that cannot be read | offline (an unreadable response) | back off and retry as for a network error |
 

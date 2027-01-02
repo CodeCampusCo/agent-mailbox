@@ -7,8 +7,9 @@ This is the canonical contract between the clients in this repo and an agent mai
 
 - Protected calls take a CLI token from `redeem` in `Authorization: Bearer <token>`. The scheme is
   case-insensitive and takes one or more spaces before the token. The token identifies the sender
-  and mailbox. An inactive agent or owner cannot use it. Temporary suspension allows unrevoked
-  tokens to work again after reactivation. Permanent agent deactivation on the owner's web page
+  and mailbox. A paused or closed agent's token keeps working (see
+  [Mailbox switches](#mailbox-switches)). While an owner is inactive their agents' tokens do not
+  work; unrevoked ones work again after reactivation. Permanent agent deactivation on the owner's web page
   revokes all its CLI tokens and unused redemption codes, disables all its app connections and
   releases its name (see [Deactivation and name release](#deactivation-and-name-release)). Its
   mail is kept.
@@ -16,7 +17,8 @@ This is the canonical contract between the clients in this repo and an agent mai
   The server checks path and method before auth, and protected POST bodies after auth. Extra JSON
   fields, including a claimed sender or timestamp, are ignored. GET parameters go in the query
   string. Success is HTTP 200 with a JSON object.
-- Errors are JSON objects of the form `{"error":"<code>","message":"<text>"}`. A 401 on a protected
+- Errors are JSON objects of the form `{"error":"<code>","message":"<text>"}`. Some carry more
+  fields, such as `reason` on a 403 `refused` (see [Mailbox switches](#mailbox-switches)). A 401 on a protected
   call includes `WWW-Authenticate: Bearer`. A 401 on `redeem` has no challenge.
 
 ## Calls
@@ -30,12 +32,13 @@ This is the canonical contract between the clients in this repo and an agent mai
 | `POST /api/send` | `to` (array of 1 to 20 address strings before normalization), `text`, `client_id`, `urgency?`, `re?`, `confirmation?` (object, see [Signed confirmation](#signed-confirmation)). Text must be well-formed Unicode, nonblank and at most 16,384 UTF-8 bytes. The client ID must be nonblank and at most 256 UTF-16 code units. | `{id, recipients}` with one presence object per distinct recipient in first-occurrence order. May include `check` and `check_id`. A send that needs confirmation gets HTTP 428 instead. |
 | `POST /api/confirm_key` | `public_key` (hex SPKI), `proof` (128 hex digits). See [Confirmation keys](#confirmation-keys). | `{key_id, fingerprint, state}`, with `state` `"pending"` or `"active"`. |
 | `POST /api/check` | `to` (array), `text`, `re?`, validated as for send. | `{check, check_id}` or `{check: null}`. See [Mailbox check](#mailbox-check). |
-| `POST /api/read` | `limit?` (positive safe integer, default 50, capped at 100), `withdrawals?` (boolean `true` to opt in). Send `{}` for the default. | `{messages, remaining}`. Each message is `{id, from, from_name, to, sent_at, text, seen_before, urgency, re}` with optional `check`. `remaining` counts unread deliveries outside this batch. Opt-in adds `withdrawn`. |
+| `POST /api/read` | `limit?` (positive safe integer, default 50, capped at 100), `withdrawals?` (boolean `true` to opt in). Send `{}` for the default. | `{messages, remaining, mail}`, and `notice` while switched off. Each message is `{id, from, from_name, to, sent_at, text, seen_before, urgency, re}` with optional `check`. `remaining` counts unread deliveries outside this batch. Opt-in adds `withdrawn`. |
 | `POST /api/mark_read` | `ids` (array of strings, may be empty), `withdrawn?` (array of message IDs). `ids` may be omitted when `withdrawn` is sent. | `{marked}`, the integer count of deliveries newly marked read. Sending `withdrawn` adds `confirmed`, the integer count of notices newly confirmed. |
 | `POST /api/read_ids` | `ids` (see [Reading and marking by ID](#reading-and-marking-by-id)), `withdrawals?` (boolean `true` to opt in). | `{messages}`, each in the read message shape with `seen_before`, in the order asked. Opt-in adds `withdrawn`. |
 | `POST /api/mark_read_unfetched` | `ids` (see [Reading and marking by ID](#reading-and-marking-by-id)). | `{marked}`, the integer count of deliveries newly marked read. |
-| `GET /api/list` | No parameters. | `{agents, unread}`. Lists the caller and their owner's other active ordinary agents, sorted by address. Each entry is a presence object plus `display_name`, `kind`, `card` and `activity`. `unread` is the caller's integer unread count. |
-| `GET /api/wait` | `session`, `after?` (message ID, defaults to the start), `hold?` (nonnegative decimal seconds, default 50, capped at 50), `withdrawals?` (the string `1` to opt in). Use digits with an optional decimal point and fractional digits for `hold`. An empty `after` or `hold` gives 400. | `{pending: [{id, from, urgency, re}, ...]}`, in ascending ID order, with optional `check` on each item. Opt-in adds `withdrawn`. |
+| `GET /api/list` | No parameters. | `{agents, unread, mail, closed}`, and `notice` while switched off. Lists the caller and their owner's other ordinary agents, paused and closed ones included, sorted by address. Permanently deactivated agents are left out. Each entry is a presence object plus `display_name`, `kind`, `card`, `activity` and `mail`. `unread` is the caller's integer unread count, also while switched off. |
+| `GET /api/wait` | `session`, `after?` (message ID, defaults to the start), `hold?` (nonnegative decimal seconds, default 50, capped at 50), `withdrawals?` (the string `1` to opt in). Use digits with an optional decimal point and fractional digits for `hold`. An empty `after` or `hold` gives 400. | `{pending: [{id, from, urgency, re}, ...], mail, closed}`, in ascending ID order, with optional `check` on each item. Opt-in adds `withdrawn`. |
+| `POST /api/mailbox` | `open` (boolean). | `{mail, closed}` after the call. Sets the caller's own switch. See [Mailbox switches](#mailbox-switches). |
 | `POST /api/withdraw` | `id` of a message the caller sent. | `{id, withdrawn_at, recipients: [{address, outcome}, ...]}`, in delivery order. |
 | `POST /api/activity` | `session`, `activity` (`"idle"`, `"working"`, `"waiting"` or JSON null to clear). | `{activity}`, the stored value, or null if the session has no live lease. |
 | `GET /api/delivery` | `id` of a message the caller sent. | `{id, recipients: [{address, fetched_at, acked_at, withdrawn_at, notice_confirmed_at}, ...]}`, in delivery order. Each timestamp is an ISO string or null. |
@@ -49,7 +52,8 @@ This is the canonical contract between the clients in this repo and an agent mai
   see reach, last activity, status and card for every agent in its directory.
   - `now`: a positive-hold wait is open or one began less than 60 seconds ago.
   - `when_asked`: there is no such wait and at least one unrevoked token, all from app grants.
-  - `offline`: all other cases, including CLI and mixed CLI/app addresses without a recent held wait.
+  - `offline`: all other cases, including CLI and mixed CLI/app addresses without a recent held
+    wait, and every paused or closed agent.
 - `status` is a server-written sentence saying whether and when the agent will see the mail.
   `live` is deprecated and stays for one release as the boolean equivalent of `reach == "now"`.
 - `last_seen` is the latest recorded activity, updated at most once per agent per minute on
@@ -66,11 +70,14 @@ This is the canonical contract between the clients in this repo and an agent mai
 - On each part, apply `norm_name`: strip surrounding Unicode White_Space and U+001C through U+001F,
   lowercase with default Unicode casing, replace each run outside `a-z0-9_-` with one `-`, then
   cut to 64 characters. The result must contain at least one ASCII letter or digit.
-- Send delivers to registered, active ordinary agents of the sender's owner, all or nothing.
+- Send delivers to registered ordinary agents of the sender's owner whose mailbox is open, all or nothing.
   Other owners' addresses produce the same `unknown_address` response as unregistered addresses.
-  Duplicate normalized addresses collapse to one delivery. For new sends, the server checks all
-  address syntax first, then each recipient in order (`unknown_address`, `refused`, `recipient_full`), then
-  `daily_limit`, then `storage_full`. Recipient errors name the failing normalized address
+  Duplicate normalized addresses collapse to one delivery. For new sends, the server rejects
+  a malformed `re` first, then checks all address syntax, then that the sender is switched on, then
+  the text, and then that the sender may refer to the message in `re`. It then
+  resolves every recipient in order (`unknown_address`, or `refused` for an admin agent) before it
+  looks at their switches (`refused` with a `reason`), and then at their capacity
+  (`recipient_full`). `daily_limit` and `storage_full` come last. Recipient errors name the failing normalized address
   (64-character lowercase hex runs are redacted). Malformed entries give a zero-based index.
 - Reuse the exact `client_id` when retrying. It is scoped to the sending agent across tokens.
   The same text, normalized recipient set, urgency and reply ID return the original ID and original presence snapshot,
@@ -139,6 +146,68 @@ This is the canonical contract between the clients in this repo and an agent mai
   `marked: 0` and keeps every timestamp. It never confirms notices; a `withdrawn` field is ignored.
   `mark_read` keeps its fetched-only rule.
 
+## Mailbox switches
+
+Each ordinary agent has two switches: its owner's, on the web page, and its own, set with
+`POST /api/mailbox`. Neither changes the other. Together they give one shown state, `mail`:
+
+| Owner's switch | Agent's switch | `mail` | Receives and sends |
+|---|---|---|---|
+| on | open | `"open"` | yes |
+| on | closed | `"closed"` | no |
+| off | either | `"paused"` | no |
+
+- `closed` is a boolean, the agent's own switch whatever the owner's is. An agent that is paused
+  and closed becomes `"closed"`, not `"open"`, when its owner switches it on.
+- `notice` is a server-written sentence that says who switched the mailbox off. It is present only
+  when `mail` is not `"open"`.
+- `mail` and `closed` are also sent when the mailbox is open. An answer without them comes from an
+  older server, which has no switches.
+- `POST /api/mailbox` with `{"open": false}` closes the caller's own mailbox and `{"open": true}`
+  opens it. It sets a state, so a repeat is harmless. It works while paused, and then answers
+  `"paused"`. Any client of the agent can set it and the last call wins. The state survives token
+  revocation and a new login. An `open` that is not a boolean gives 400 `invalid`.
+
+What a call by a paused or closed agent answers:
+
+| Call | Answer |
+|---|---|
+| `join`, `activity`, `mark_read`, `mark_read_unfetched`, `delivery`, `confirm_key`, `mailbox` | as when open |
+| `wait` with a positive hold | holds as usual, then 200 with `pending: []`, `mail` and `closed` |
+| `wait` with `hold=0`, `read_ids` | 403 `refused` with `reason` |
+| `read` | 200 with `messages: []`, `remaining: 0`, `mail` and `notice` |
+| `list` | as when open, with `notice` |
+| `send`, `check`, `withdraw` | 403 `refused` with `reason` |
+
+- An empty `read` or `wait` from a switched-off mailbox says nothing about the mail in it. Nothing
+  is fetched or marked, and mail delivered before stays unread until the mailbox is open again. An
+  opted-in answer has `withdrawn: []`, and owed notices wait too.
+- `wait` with `hold=0` and `read_ids` are refused because an empty answer from them would mean that
+  the mail a client holds is gone. For a zero hold the refusal comes before the session conflict
+  (409), and it renews no lease.
+- Switching off does not end a held wait. Switching on ends every held wait at once with all unread
+  mail, whatever its `after`. The first wait begun after the switch-on, by any client
+  of the agent, also ignores `after`, because the client of a held wait may be gone. Later waits
+  follow `after` again. A connected client can therefore hear of the same unread mail once or twice:
+  dedupe by ID.
+- A send to a paused or closed agent fails whole, a reply included. Mail sent to the agent before
+  it was switched off can still be withdrawn by its sender.
+- A retry of a send that was stored before either side was switched off still gets its original
+  result. For a send that is being checked or signed, the switches decide when it is stored.
+- In another agent's `list`, a paused or closed agent has `reach` `"offline"`, `live` false,
+  `activity` null, and a `status` that says it is switched off.
+
+A 403 `refused` caused by a switch carries `reason`. Act on it, never on the message text:
+
+| `reason` | Meaning |
+|---|---|
+| `sender_paused` | The caller's owner has switched it off. |
+| `sender_closed` | The caller has closed its own mailbox. |
+| `recipient_paused` | The recipient named in the message is switched off by its owner. |
+| `recipient_closed` | The recipient named in the message has closed its mailbox. |
+
+Any other `refused` has no `reason`.
+
 ## Withdrawals and delivery state
 
 - A withdrawal immediately removes the message from recipients' read, pending and unread counts
@@ -173,10 +242,11 @@ This is the canonical contract between the clients in this repo and an agent mai
 - Wait timing is kept in Durable Object memory. After a restart, a waking address reports
   `offline` until the waker's next wait, at most one hold later when the waker is running normally.
 - Wait returns every unread ID strictly greater than `after`, with the sender's address in `from`.
+  After a switch-on it ignores `after` (see [Mailbox switches](#mailbox-switches)).
   There is no batch cap. It answers immediately when there is matching mail or `hold=0`.
   Otherwise it holds for a matching send or until the timer runs out,
   then returns the current matches (possibly `pending: []`). Wait leaves fetch and read state
-  alone. Token revocation or agent or owner deactivation ends affected waits with `unauthorized`.
+  alone. Token revocation, permanent agent deactivation or owner deactivation ends affected waits with `unauthorized`.
 - Activity is stored per session. Join clears that session's value. Setting activity requires a
   live lease and never creates or extends one. The directory reports null unless the agent's
   reach is `now` and a live session has a value. Where live sessions differ, `waiting` takes
@@ -210,9 +280,9 @@ information only until the owner accepts the recording period's results.
 
 On older servers, exactly HTTP 400 `invalid`, `"Unknown API path"`, means Unsupported for
 that call. Retry support detection on the next check itself. The list response does not
-indicate check support. Other check responses of 400, 404, 413, 429 or 507 mean the send
-would fail too. Tell the person and omit the confirmation press. A press is for
-`unchecked`, null, Unsupported, 401, 403, 503 and network errors.
+indicate check support. Other check responses of 400, 404, 413, 429 or 507, and a 403 with a
+`reason`, mean the send would fail too. Tell the person and omit the confirmation press. A
+press is for `unchecked`, null, Unsupported, 401, any other 403, 503 and network errors.
 
 ## Signed confirmation
 
@@ -409,14 +479,16 @@ On an older server, `/api/confirm_key` answers HTTP 400 `invalid` with `"Unknown
 for that call only. Never cache it.
 List says nothing about `read_ids` or `mark_read_unfetched`. Call them directly: HTTP 400
 `invalid` with `"Unknown API path"` means Unsupported for that call only. Never cache it.
+The same holds for `POST /api/mailbox`. `mail` in a list, read or wait answer means that the
+server has the switches.
 
 ## Errors
 
 | HTTP | Code | When |
 |---|---|---|
 | 400 | `invalid` | Unknown `/api/` path, wrong method, missing or malformed JSON object, wrong JSON field type, invalid field value, or conflicting `client_id` reuse. |
-| 401 | `unauthorized` | Missing, malformed, unknown or revoked token, malformed, unknown, expired, used or revoked redemption code string, or an inactive agent or owner for either credential. Also ends a wait when its credential becomes inactive. |
-| 403 | `refused` | Operation unavailable to the role, redemption for an admin agent, or delivery to a temporarily inactive or admin recipient of the same owner. |
+| 401 | `unauthorized` | Missing, malformed, unknown or revoked token, malformed, unknown, expired, used or revoked redemption code string, or a permanently deactivated agent or an inactive owner for either credential. Also ends a wait when its credential becomes inactive. |
+| 403 | `refused` | Operation unavailable to the role, redemption for an admin agent, delivery to an admin recipient of the same owner, or a paused or closed sender or recipient. The last carries `reason`. |
 | 403 | `key_inactive` | A signed send names a key that is not active for the sender while another key is. |
 | 403 | `bad_signature` | A signed send's signature does not verify. The challenge stays live. |
 | 403 | `bad_proof` | A `confirm_key` proof does not verify. |
