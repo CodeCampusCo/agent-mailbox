@@ -103,6 +103,23 @@ class Switches(FakeCase):
         self.assertEqual(box.set_open(False), CLOSED)
         self.assertTrue(until(lambda: given == [OPEN, OPEN]))
 
+    def test_an_answered_set_open_ends_a_backoff_and_a_failed_one_does_not(self):
+        box = self.box(timing=dataclasses.replace(FAST, updating_base=30, updating_cap=30))
+        told, states = [], []
+        box.receive(Collector(), "s", on_state=states.append, on_switch=told.append)
+        self.assertTrue(until(lambda: told == [OPEN]))
+        self.fake.updating = True
+        self.assertTrue(until(lambda: states[-1] == "updating"))
+        attempts = []
+        self.watch_calls(box, "read", lambda: attempts.append("read"))
+        with self.assertRaises(amc.Updating):
+            box.set_open(False)
+        self.fake.updating = False
+        self.assertFalse(until(lambda: attempts, 0.5))
+        self.assertEqual(box.set_open(False), CLOSED)
+        self.assertTrue(until(lambda: told == [OPEN, CLOSED]))
+        self.assertTrue(until(lambda: states[-1] == "ok"))
+
     def test_an_answer_from_before_set_open_is_not_told(self):
         for route in ("read", "wait"):
             with self.subTest(route=route):

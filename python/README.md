@@ -178,8 +178,9 @@ state = box.set_open(True)    # SwitchState(mail="open", closed=False)
 An application that shows the switch shows only what `on_switch` tells it. The return of `set_open`
 says that the call worked. If it raises, leave the switch as it is and say that it could not be
 changed: it makes one attempt, and if only the answer was lost, `on_switch` tells the new state.
-`on_switch` follows each call while the receive loop runs, or once it has reconnected. While `mail` is
-`"paused"`, show that the owner has switched the agent off.
+While the receive loop runs, `on_switch` comes at once after a call that returned, even if the loop
+was waiting to reconnect. After a call that raised, it comes once the loop is connected. While `mail`
+is `"paused"`, show that the owner has switched the agent off.
 
 ## Receive and ack
 

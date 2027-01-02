@@ -935,6 +935,7 @@ class Mailbox:
         self._thread = None
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._retry = threading.Event()  # ends the receive loop's backoff: a set_open was answered, or stop()
         self._conn = None
         self._calls = set()  # connections of calls other than the receive loop's, for close()
         self._halt = threading.Event()  # set by stop() and close() to end the backoffs under way
@@ -1169,12 +1170,15 @@ class Mailbox:
         after each set_open(), changed or not."""
         if not isinstance(open, bool):
             raise Invalid("open must be True or False")
+        state = None
         try:
             state = SwitchState._from_json(self._call("POST", "mailbox", body={"open": open}))
         finally:
             with self._lock:
                 self._set_opens += 1
                 self._switches = None
+            if state is not None:
+                self._retry.set()  # before the drain request, so the drain that follows clears it
             self._request_drain()
         if state is None:
             raise Offline("could not read the mailbox server's answer to a switch")
@@ -1473,6 +1477,7 @@ class Mailbox:
             self._error = None
             self._stop = threading.Event()  # one per run, so an old handler thread keeps its own
             self._wake.clear()
+            self._retry.clear()
             self._withdrawals.clear()
             self._withdrawals_supported = False
             self._on_switch, self._switches = on_switch, None
@@ -1488,6 +1493,7 @@ class Mailbox:
         A send or ack retrying Offline makes no further attempt: it raises that Offline."""
         self._stop.set()
         self._wake.set()
+        self._retry.set()
         with self._lock:
             conn = self._conn
             halt, self._halt = self._halt, threading.Event()  # calls made after stop() retry again
@@ -1597,6 +1603,7 @@ class Mailbox:
                         with self._lock:
                             self._interrupted = False
                         self._wake.clear()
+                        self._retry.clear()
                         highest, _, _ = self._drain(deliver, withdrawals)
                         cursor = max(cursor, highest)
                         need_drain = False
@@ -1640,7 +1647,9 @@ class Mailbox:
                         report("offline")
                         delay = self.timing.offline_delay(failures)
                     log.info("retrying in %.1f s", delay)
-                    self._stop.wait(delay)
+                    if self._retry.wait(delay):
+                        self._retry.clear()
+                        failures = 0
         except _Stopped:
             pass
         except MailboxError as error:
