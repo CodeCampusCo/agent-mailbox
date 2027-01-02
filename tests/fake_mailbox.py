@@ -403,7 +403,9 @@ class FakeMailbox:
             self.switch(address, closed=not args["open"])
             return self.switches(address)
         if route == "check":
+            to, parent_id = self.send_shape(address, args)
             self.require_open(address)
+            self.validate_delivery(address, to, args["text"], parent_id)
             return self.check_responses.pop(0) if self.check_responses else {"check": None}
         if route == "list":
             return {"agents": [{k: agent[k] for k in ("display_name", "kind", "card")}
@@ -596,36 +598,28 @@ class FakeMailbox:
             self.confirm_challenges[key] = challenge, digest, expires, label
         raise Fault(428, "confirmation_required", challenge=challenge, **label)
 
-    def send(self, address, args):
-        to, body, cid = (args[k] for k in ("to", "text", "client_id"))
-        if (not isinstance(to, list) or not 1 <= len(to) <= 20 or not isinstance(body, str)
-                or not isinstance(cid, str) or not cid.strip() or len(cid) > 256):
+    def send_shape(self, address, args):
+        to = args["to"]
+        if not isinstance(to, list) or not isinstance(args["text"], str):
             raise Fault(400, "invalid")
+        parent_id = None if self.old_server else args.get("re")
+        if not self.old_server and "re" in args:
+            self.message(parent_id)
+        if not 1 <= len(to) <= 20:
+            raise Fault(400, "invalid")
+        if "client_id" in args:
+            cid = args["client_id"]
+            if not isinstance(cid, str) or not cid.strip() or len(cid) > 256:
+                raise Fault(400, "invalid")
         targets = []
         for target in to:
             if not isinstance(target, str) or target.count("@") > 1:
                 raise Fault(400, "invalid")
             name, sep, owner = target.partition("@")
             targets.append(self.name(name) + "@" + (self.name(owner) if sep else address.split("@")[1]))
-        to = list(dict.fromkeys(targets))
-        urgency = "normal" if self.old_server else args.get("urgency", "normal")
-        parent_id = None if self.old_server else args.get("re")
-        if urgency not in ("urgent", "normal"):
-            raise Fault(400, "invalid", "urgency must be urgent or normal")
-        confirmation = args.get("confirmation") if not self.old_server else None
-        if not self.old_server and "confirmation" in args:
-            if (not isinstance(confirmation, dict) or set(confirmation) != {"nonce", "key_id", "signature"}
-                    or not all(self.is_hex(confirmation[k], n) for k, n in (("nonce", 64), ("key_id", 32),
-                                                                           ("signature", 128)))):
-                raise Fault(400, "invalid", "Invalid confirmation")
-        has_parent = not self.old_server and "re" in args
-        parent = self.message(parent_id) if has_parent else None
-        key = address, cid
-        if key in self.sends:
-            first_to, first_body, first_urgency, first_parent, result = self.sends[key]
-            if set(to) != set(first_to) or (body, urgency, parent_id) != (first_body, first_urgency, first_parent):
-                raise Fault(400, "invalid", "client_id was already used for another message")
-            return self.send_response(result)
+        return list(dict.fromkeys(targets)), parent_id
+
+    def validate_delivery(self, address, to, body, parent_id):
         try:
             size = len(body.encode())
         except UnicodeError:
@@ -634,10 +628,10 @@ class FakeMailbox:
             raise Fault(400, "invalid")
         if size > 16384:
             raise Fault(413, "too_large")
-        self.require_open(address)
-        if has_parent and (parent is None or (parent["from"] != address and
-                           (address not in parent["to"] or
-                            (parent["withdrawn_at"] and address not in parent["seen"])))):
+        parent = None if parent_id is None else self.message(parent_id)
+        if parent_id is not None and (parent is None or (parent["from"] != address and
+                                      (address not in parent["to"] or
+                                       (parent["withdrawn_at"] and address not in parent["seen"])))):
             raise Fault(400, "invalid", "Unknown message id")
         for target in to:
             if not self.visible(address, target) or target not in self.agents:
@@ -653,13 +647,35 @@ class FakeMailbox:
             if sum(m["from"] == address for m in self.unread(target)) >= 100:
                 raise Fault(429, "recipient_full", target)
         owner = address.split("@")[1]
-        now = self.now()
-        day = now // 86400
+        day = self.now() // 86400
         deliveries = sum(len(m["to"]) for m in self.mail if m["from"].split("@")[1] == owner and m["day"] == day)
         if deliveries + len(to) > self.daily_limit:
             raise Fault(429, "daily_limit")
         if self.storage_full:
             raise Fault(507, "storage_full")
+
+    def send(self, address, args):
+        confirmation = args.get("confirmation") if not self.old_server else None
+        if not self.old_server and "confirmation" in args:
+            if (not isinstance(confirmation, dict) or set(confirmation) != {"nonce", "key_id", "signature"}
+                    or not all(self.is_hex(confirmation[k], n) for k, n in (("nonce", 64), ("key_id", 32),
+                                                                           ("signature", 128)))):
+                raise Fault(400, "invalid", "Invalid confirmation")
+        urgency = "normal" if self.old_server else args.get("urgency", "normal")
+        if urgency not in ("urgent", "normal"):
+            raise Fault(400, "invalid", "urgency must be urgent or normal")
+        to, parent_id = self.send_shape(address, args)
+        body, cid = args["text"], args["client_id"]
+        key = address, cid
+        if key in self.sends:
+            first_to, first_body, first_urgency, first_parent, result = self.sends[key]
+            if set(to) != set(first_to) or (body, urgency, parent_id) != (first_body, first_urgency, first_parent):
+                raise Fault(400, "invalid", "client_id was already used for another message")
+            return self.send_response(result)
+        self.require_open(address)
+        self.validate_delivery(address, to, body, parent_id)
+        now = self.now()
+        day = now // 86400
         check = self.send_verdict(address, cid, to, body, parent_id, urgency, args)
         mid = f"{len(self.mail) + 1:016d}"
         self.mail.append({"id": mid, "from": address, "from_name": self.agents[address]["display_name"],
