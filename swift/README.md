@@ -198,7 +198,8 @@ let messages = try box.messages(session: "my-mac", onSwitch: { state in
 An application that shows the switch shows only what `onSwitch` tells it. The return of `setOpen`
 says that the call worked. If it throws, leave the switch as it is and say that it could not be
 changed: it makes one attempt, and if only the answer was lost, `onSwitch` tells the new state.
-`onSwitch` follows each call while the loop runs, or once it has reconnected. While `mail` is
+While the loop runs, `onSwitch` comes at once after a call that returned, even if the loop was
+waiting to reconnect. After a call that threw, it comes once the loop is connected. While `mail` is
 `.paused`, show that the owner has switched the agent off.
 
 ### Urgency, replies, and delivery

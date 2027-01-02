@@ -127,6 +127,31 @@ final class SwitchTests: FakeCase {
         XCTAssertTrue(reported)
     }
 
+    func testAnAnsweredSetOpenEndsABackoffAndAFailedOneDoesNot() async throws {
+        var timing = fastTiming()
+        timing.updatingBase = 30
+        timing.updatingCap = 30
+        let backoffs = Collected<Int>()
+        var hooks = Hooks()
+        hooks.backoff = { _, failures, _, _ in backoffs.append(failures) }
+        let robot = try await box(timing: timing, hooks: hooks)
+        let (_, told) = try consumeSwitches(robot)
+        var reached = await until { told.all == [self.open] }
+        XCTAssertTrue(reached)
+        try fake.set("updating", true)
+        reached = await until { backoffs.all == [1] }
+        XCTAssertTrue(reached)
+        _ = await assertKind(.updating) { try await robot.setOpen(false) }
+        try fake.set("updating", false)
+        let reads = try fake.calls("read")
+        let retried = try await until(0.5) { try self.fake.calls("read") > reads }
+        XCTAssertFalse(retried)
+        let answer = try await robot.setOpen(false)
+        XCTAssertEqual(answer, closed)
+        reached = await until { told.all == [self.open, self.closed] }
+        XCTAssertTrue(reached)
+    }
+
     func testAnAnswerFromBeforeSetOpenIsNotTold() async throws {
         for held in ["read", "wait"] {
             let armed = Event(), asked = Event(), release = Event()

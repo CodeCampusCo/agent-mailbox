@@ -123,16 +123,22 @@ extension Mailbox {
     /// `setOpen(_:)`, changed or not.
     @discardableResult
     public func setOpen(_ open: Bool) async throws -> SwitchState {
+        var answered = false
         defer {
             core.withLock { c in
                 c.setOpens += 1
                 c.current?.switches = nil
             }
-            requestDrain()
+            if answered {
+                retryNow()  // the connection works, so a backoff need not run out
+            } else {
+                requestDrain()
+            }
         }
         guard let state = SwitchState(json: try await call("POST", "mailbox", body: ["open": open])) else {
             throw MailboxError.unreadable
         }
+        answered = true
         return state
     }
 
