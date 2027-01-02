@@ -171,6 +171,29 @@ class Watcher(FakeCase):
         self.assertNotIn("thread/resume", self.methods())
         self.assertNotIn("turn/start", self.methods())
 
+    def test_a_switch_on_rings_once_more_for_unread_mail(self):
+        self.ready()
+        self.send("brief")
+        rings = []
+        with mock.patch.object(mb, "POLL_S", 0.02), \
+                mock.patch.object(self.watcher, "_ring", side_effect=lambda tid, _: rings.append(tid) or True):
+            worker = Thread(target=self.watcher.run)
+            worker.start()
+            try:
+                self.assertTrue(wait_for(lambda: len(rings) == 1 and self.fake.active))
+                self.fake.switch("one@owner", paused=True)
+                self.fake.switch("one@owner", paused=False)
+                self.assertTrue(wait_for(lambda: len(rings) == 2))
+                before = len(self.fake.calls)
+                self.assertTrue(wait_for(lambda: len(self.fake.calls) >= before + 4))
+                self.assertEqual(len(rings), 2)
+                self.send("second")
+                self.assertTrue(wait_for(lambda: len(rings) == 3))
+            finally:
+                self.watcher.close()
+                worker.join(5)
+                os.close(self.watcher.fd)
+
     def test_unload_during_wait_defers_ring_until_reload(self):
         self.ready()
         self.fake.hold = 2
