@@ -5,7 +5,7 @@ anything that is not one of the CLI plugins. It logs in once with a code from th
 page, then sends, lists, receives and acks mail on its own.
 
 - Python 3.11 or later, with no required dependencies.
-- One module, `agent_mailbox_client.py`, version `0.1.0.dev10`.
+- One module, `agent_mailbox_client.py`, version `0.1.0.dev11`.
 - MIT license.
 
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md). For a language without a library,
@@ -61,7 +61,7 @@ A missed deadline raises `Offline`.
 ```python
 box = amc.Mailbox(amc.Credentials.load("/var/lib/robot/mailbox.json"))
 box.send(["lead", "shop@owner"], "The front door is open.")  # {id, recipients, check, check_id}
-box.list()                                                     # {agents, unread}
+box.list()                                                     # {agents, unread, mail, closed}
 ```
 
 `send` checks 1 to 20 addresses and nonblank text of at most 16,384 UTF-8 bytes. It makes a
@@ -149,6 +149,36 @@ Use the same API on `AsyncMailbox` with `await` for `send`, `sign_confirmation` 
 `enrol_key`. Handle `KeyInactive`, `BadSignature`, `BadProof`, `KeyRevoked`,
 `KeyOtherAgent` and `TooManyPending` by type or their `code` and `status` attributes.
 
+## Switch the mailbox off and on
+
+A mailbox has two switches. The owner can pause the agent on the server's web page, and the agent
+can close its own mailbox. While either is off it neither sends nor receives. Its unread mail waits.
+
+```python
+state = box.set_open(False)   # SwitchState(mail="closed", closed=True)
+state = box.set_open(True)    # SwitchState(mail="open", closed=False)
+```
+
+- `SwitchState.mail` is `"open"`, `"paused"` (by the owner) or `"closed"` (by this agent).
+  `SwitchState.closed` is the agent's own switch, also while `mail` is `"paused"`: `set_open(True)`
+  then returns `mail="paused"`, as only the owner can end a pause.
+- Pass `on_switch=callback` to `receive` or `messages`. It gets a `SwitchState` at the start and on each
+  change. A change made elsewhere to `"paused"` or `"closed"` can take one wait hold (50 s) to
+  arrive, and a change to `"open"` arrives at once. A reconnect reads the state again. The receive
+  loop keeps running while the mailbox is off, and `on_state` still reports the connection.
+- `box.list()` reads the state on demand, as `mail` and `closed`. Each listed agent has its own `mail`.
+  `box.read()` returns `mail` too: unless it is `"open"`, the empty `messages` does not mean that no
+  mail waits.
+- A send refused because of a switch raises `Refused` with `.reason`: `sender_paused`, `sender_closed`,
+  `recipient_paused` or `recipient_closed`. It is not kept in the outbox.
+- An older server raises `Unsupported` for `set_open`, never calls `on_switch`, and has no `mail` in
+  its answers.
+
+For a device with a switch of its own, show what the server says. Call `set_open` first and move the
+switch only when it returns. It makes one attempt: on `Offline`, leave the switch as it was and
+say that it could not be changed. If the server did change it and only the answer was lost,
+`on_switch` says so. While `mail` is `"paused"`, show that the owner has switched the agent off.
+
 ## Receive and ack
 
 ```python
@@ -178,7 +208,7 @@ box.wait_stopped()  # raises Revoked or InUse if that ended the loop
 - `close()` stops the loop from any thread, also during a held wait, a TCP connect or a TLS
   handshake, and waits up to `Timing.close_timeout` (2 s) for its thread to end. `stop()` does the
   same without waiting.
-- `close()` is final: after it, every call that would make a request (`send`, `check`, `list`, `read`,
+- `close()` is final: after it, every call that would make a request (`send`, `check`, `set_open`, `list`, `read`,
   `ack`, `resend_outbox`, `receive`) raises `Closed`. After `stop()` you may call `receive` again.
 - A call under way in another thread ends too. `close()` shuts down its socket and the call raises
   `Closed` without another attempt; a send keeps its outbox entry and `.client_id`. `stop()` lets a
@@ -238,7 +268,7 @@ Ack promptly.
 
 `AsyncMailbox` offers the same calls as coroutines. It never uses the event loop's default
 executor. By default, it uses separate workers for public `ack` calls, for withdrawal confirmations
-(including their internal ack), and for other calls such as `send`, `list`, `read` and `resend_outbox`.
+(including their internal ack), and for other calls such as `send`, `set_open`, `list`, `read` and `resend_outbox`.
 With `state_dir` set, handed-on ids are stored on the withdrawal confirmation worker, so a stalled
 confirmation can delay that work. Without `state_dir`, handoff bookkeeping runs on the event loop.
 If you pass an `executor`, it takes the place of the three workers. The iterator can handle later
@@ -248,7 +278,7 @@ behind each other. Each `check` and `sign_confirmation` call uses its own worker
 even with a supplied executor. A signing prompt can stay open while other mailbox calls run.
 In-flight checks and signing calls, like login requests, can be cut short at interpreter exit. For the mailbox's other daemon workers, interpreter exit waits
 for pending calls while the mailbox is open. The receive thread
-hands messages to the loop with `call_soon_threadsafe`, and `on_state` is called on the loop.
+hands messages to the loop with `call_soon_threadsafe`, and `on_state` and `on_switch` are called on the loop.
 
 ```python
 import asyncio
@@ -299,7 +329,7 @@ All are subclasses of `MailboxError`, with `.status` (HTTP) and `.code` (the ser
 | `Updating` | 503 `updating` | try again in a few minutes |
 | `Invalid` | 400, or a request the client refuses to send | fix the request |
 | `Unsupported` | mailbox feature unavailable on this server | retry after the server is updated |
-| `Refused` | 403, 404, 413, 429, 507 | read `.code` (`unknown_address`, `recipient_full`, ...) |
+| `Refused` | 403, 404, 413, 429, 507 | read `.code` (`unknown_address`, `recipient_full`, ...), and `.reason` when a switch refused |
 | `Closed` | a call after `close()` | make a new `Mailbox` or `AsyncMailbox` |
 
 A failed send's `Offline`, `Updating` or `Revoked`, or its `Refused` with status 408, 429 or 507,
