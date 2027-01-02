@@ -5,7 +5,7 @@ package: a project may copy it as it is. The HTTP contract is docs/contract.md
 in the agent-mailbox repository.
 """
 
-__version__ = "0.1.0.dev10"
+__version__ = "0.1.0.dev11"
 
 import argparse
 import asyncio
@@ -43,7 +43,8 @@ __all__ = [
     "FileConfirmationSigner", "KeyInactive", "KeyOtherAgent", "KeyRevoked", "MissingCryptoDependency",
     "NoConfirmationKey",
     "TooManyPending", "confirmation_bytes", "confirmation_key_info", "confirmation_proof_bytes",
-    "sign_confirmation", "Offline", "Refused", "Revoked", "Timing", "Unreachable", "Unsupported", "Updating", "redeem",
+    "sign_confirmation", "Offline", "Refused", "Revoked", "SwitchState", "Timing", "Unreachable", "Unsupported",
+    "Updating", "redeem",
 ]
 
 log = logging.getLogger("agent_mailbox_client")
@@ -104,7 +105,11 @@ class MissingCryptoDependency(MailboxError):
 
 class Refused(MailboxError):
     """HTTP 403, 404, 413, 429, 507 or another refusal, with the server's code and message.
-    In the receive loop, 408 and 429 (from a proxy, say) back off as Offline does."""
+    In the receive loop, 408 and 429 (from a proxy, say) back off as Offline does.
+    `reason` says which switch refused: sender_paused, sender_closed, recipient_paused or
+    recipient_closed. None when no switch did."""
+
+    reason = None
 
 
 class NoConfirmationKey(Refused):
@@ -355,11 +360,15 @@ class _Http:
 
 
 def _error(status, result, route, secrets):
-    code = message = None
+    def plain(key):
+        """Only a plain code goes into an error, never anything carrying a secret."""
+        value = result.get(key)
+        if isinstance(value, str) and ERROR_CODE_RE.fullmatch(value) and redact(value, secrets) == value:
+            return value
+
+    code = message = reason = None
     if isinstance(result, dict):
-        code = result.get("error")
-        if not isinstance(code, str) or not ERROR_CODE_RE.fullmatch(code) or redact(code, secrets) != code:
-            code = None  # only a plain code goes into an error, never anything carrying a secret
+        code, reason = plain("error"), plain("reason")
         message = result.get("message") if isinstance(result.get("message"), str) else None
     if message is not None:
         message = redact(message, secrets)[:500]
@@ -392,14 +401,16 @@ def _error(status, result, route, secrets):
     if status >= 500 and status != 507:
         return Offline(f"the mailbox server failed (HTTP {status})", status=status, code=code)
     if status == 400:
-        if (route in ("withdraw", "activity", "delivery", "check", "confirm_key") and code == "invalid"
+        if (route in ("withdraw", "activity", "delivery", "check", "confirm_key", "mailbox") and code == "invalid"
                 and message == "Unknown API path"):
             return Unsupported("the mailbox server does not recognize this feature", status=status, code=code)
         return Invalid(f"the mailbox server refused the request as invalid ({detail})", status=status, code=code)
     if 300 <= status < 400:
         return Refused(f"the mailbox server answered with a redirect (HTTP {status}); redirects are not followed",
                        status=status, code=code or "redirect")
-    return Refused(f"the mailbox server refused the request ({detail})", status=status, code=code)
+    refused = Refused(f"the mailbox server refused the request ({detail})", status=status, code=code)
+    refused.reason = reason
+    return refused
 
 
 # Credentials and messages
@@ -711,6 +722,20 @@ class CheckResult:
     check_id: str | None
 
 
+@dataclasses.dataclass(frozen=True)
+class SwitchState:
+    """The mailbox's two switches. `mail` is "open", "paused" (switched off by the owner) or
+    "closed" (by this agent). `closed` is this agent's own switch, also while `mail` is "paused"."""
+
+    mail: str
+    closed: bool
+
+    @classmethod
+    def _from_json(cls, item):
+        mail, closed = item.get("mail"), item.get("closed")
+        return cls(mail, closed) if isinstance(mail, str) and mail and isinstance(closed, bool) else None
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class _Withdrawal:
     id: str
@@ -910,6 +935,7 @@ class Mailbox:
         self._thread = None
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._retry = threading.Event()  # ends the receive loop's backoff: a set_open was answered, or stop()
         self._conn = None
         self._calls = set()  # connections of calls other than the receive loop's, for close()
         self._halt = threading.Event()  # set by stop() and close() to end the backoffs under way
@@ -924,6 +950,9 @@ class Mailbox:
         self._activity = _UNSET
         self._session = None
         self._activity_rejoin = threading.Event()
+        self._on_switch = self._switches = None  # the receive loop's callback, and what it was last told
+        self._set_opens = 0  # set_open calls so far, so the loop can tell that one ended since it asked
+        self._read_off = False  # the last read found the mailbox switched off, so it says nothing of unread mail
 
     @property
     def address(self):
@@ -1130,8 +1159,30 @@ class Mailbox:
         return results
 
     def list(self):
-        """GET /api/list: {agents, unread}."""
+        """GET /api/list: {agents, unread, mail, closed}, and `notice` while switched off."""
         return self._call("GET", "list")
+
+    def set_open(self, open):
+        """Open or close this agent's own mailbox. Returns the SwitchState after the call, which is
+        still "paused" while the owner has switched the agent off. Makes one attempt: after
+        Offline the switch may or may not have changed, and list() says which. An application that
+        shows the switch shows only what `on_switch` tells it: a running receive loop calls it
+        after each set_open(), changed or not."""
+        if not isinstance(open, bool):
+            raise Invalid("open must be True or False")
+        state = None
+        try:
+            state = SwitchState._from_json(self._call("POST", "mailbox", body={"open": open}))
+        finally:
+            with self._lock:
+                self._set_opens += 1
+                self._switches = None
+            if state is not None:
+                self._retry.set()  # before the drain request, so the drain that follows clears it
+            self._request_drain()
+        if state is None:
+            raise Offline("could not read the mailbox server's answer to a switch")
+        return state
 
     def _require_features(self, *, track=None):
         self._check_open()
@@ -1179,12 +1230,14 @@ class Mailbox:
             self._activity = value
 
     def read(self, limit=100):
-        """POST /api/read once: {messages: [Message], remaining}. Marks nothing read."""
+        """POST /api/read once: {messages: [Message], remaining, mail}. Marks nothing read. `mail` is
+        as in SwitchState, or None from an older server; unless "open", there are no messages."""
         result = self._call("POST", "read", body={"limit": limit})
         messages = result.get("messages")
         if not isinstance(messages, list) or not isinstance(result.get("remaining"), int):
             raise Offline("could not read the mailbox server's response")
-        return {"messages": [Message.from_json(m) for m in messages], "remaining": result["remaining"]}
+        return {"messages": [Message.from_json(m) for m in messages], "remaining": result["remaining"],
+                "mail": result.get("mail")}
 
     def ack(self, ids):
         """POST /api/mark_read for these ids. Any later time, also after a restart. Returns marked."""
@@ -1240,9 +1293,11 @@ class Mailbox:
 
     # Receive loop
 
-    def receive(self, handler, session, on_state=None, on_withdrawn=None):
+    def receive(self, handler, session, on_state=None, on_withdrawn=None, on_switch=None):
         """Start the receive loop in a daemon thread. `handler(message)` runs on a second daemon
-        thread, one message at a time, so a slow handler never stalls waits or lease renewal."""
+        thread, one message at a time, so a slow handler never stalls waits or lease renewal.
+        `on_switch(SwitchState)` is called like on_state, at the start, on each change and after
+        each set_open()."""
         if inspect.iscoroutinefunction(on_withdrawn):
             raise TypeError("on_withdrawn must be a plain function")
         handoff = queue.SimpleQueue()
@@ -1267,7 +1322,7 @@ class Mailbox:
                     log.error("handler failed on %s: %s", message.id, type(error).__name__)
 
         stop = self._start(session, handoff.put, on_state, on_end=lambda: handoff.put(None),
-                           withdrawals=on_withdrawn is not None)
+                           withdrawals=on_withdrawn is not None, on_switch=on_switch)
         threading.Thread(target=dispatch, args=(stop,), name="agent-mailbox-handler", daemon=True).start()
 
     def _handing_on(self, message):
@@ -1287,6 +1342,28 @@ class Mailbox:
             if not still_delivered:
                 self._state.remove([message.id])
         return True
+
+    def _report_switches(self, answer, set_opens):
+        """Tell on_switch what `answer` says, unless a set_open() ended since it was asked for:
+        `set_opens` is the count from before the request."""
+        if self._on_switch is None or "mail" not in answer:
+            return
+        state = SwitchState._from_json(answer)
+        if state is None:  # a read has no `closed`, and only "paused" leaves it open
+            mail = answer["mail"]
+            state = (SwitchState(mail, mail == "closed") if mail in ("open", "closed") else
+                     SwitchState._from_json(self._call("GET", "list", track=self._track)))
+        with self._lock:
+            if (state is None or state == self._switches or set_opens != self._set_opens
+                    or self._stop.is_set()):
+                return
+            self._switches = state
+        log.info("mailbox switches: mail %s, closed %s",
+                 state.mail if state.mail in ("open", "paused", "closed") else "unknown", state.closed)
+        try:
+            self._on_switch(state)
+        except Exception as error:
+            log.error("on_switch failed: %s", type(error).__name__)
 
     def _offer_withdrawals(self, result, deliver):
         if "withdrawn" not in result:
@@ -1387,7 +1464,7 @@ class Mailbox:
             self._state.remove(ids)
         self._request_drain()
 
-    def _start(self, session, deliver, on_state, on_end=None, *, withdrawals=False):
+    def _start(self, session, deliver, on_state, on_end=None, *, withdrawals=False, on_switch=None):
         if not isinstance(session, str) or not SESSION_RE.fullmatch(session):
             raise Invalid("session is 1 to 128 characters from A-Z a-z 0-9 _ -")
         self._check_open()
@@ -1400,8 +1477,10 @@ class Mailbox:
             self._error = None
             self._stop = threading.Event()  # one per run, so an old handler thread keeps its own
             self._wake.clear()
+            self._retry.clear()
             self._withdrawals.clear()
             self._withdrawals_supported = False
+            self._on_switch, self._switches = on_switch, None
             self._activity_rejoin.clear()
             self._thread = threading.Thread(target=self._run, args=(session, deliver, on_state, on_end, withdrawals),
                                             name="agent-mailbox-receive", daemon=True)
@@ -1414,6 +1493,7 @@ class Mailbox:
         A send or ack retrying Offline makes no further attempt: it raises that Offline."""
         self._stop.set()
         self._wake.set()
+        self._retry.set()
         with self._lock:
             conn = self._conn
             halt, self._halt = self._halt, threading.Event()  # calls made after stop() retry again
@@ -1523,6 +1603,7 @@ class Mailbox:
                         with self._lock:
                             self._interrupted = False
                         self._wake.clear()
+                        self._retry.clear()
                         highest, _, _ = self._drain(deliver, withdrawals)
                         cursor = max(cursor, highest)
                         need_drain = False
@@ -1533,16 +1614,17 @@ class Mailbox:
                     if self._activity is not _UNSET and time.monotonic() - lease_at >= 60:
                         continue
                     started = time.monotonic()
-                    pending = self._wait(session, cursor, deliver, withdrawals)
+                    pending, mail = self._wait(session, cursor, deliver, withdrawals)
                     lease_at = started
                     # Only a wait that completes resets the backoff and reports ok. A drain can
                     # pass where a proxy cuts every long poll, so it must not reset either one.
                     report("ok")
                     failures = 0
-                    if pending:
+                    if pending or (self._read_off and mail == "open"):
                         highest, seen, complete = self._drain(deliver, withdrawals)
-                        self._after_wait(pending, seen, complete)
-                        cursor = max([cursor, highest] + pending)
+                        if not self._read_off:
+                            self._after_wait(pending, seen, complete)
+                            cursor = max([cursor, highest] + pending)
                 except _Interrupted:
                     need_drain = True
                 except (Offline, Updating, Refused) as error:
@@ -1565,7 +1647,9 @@ class Mailbox:
                         report("offline")
                         delay = self.timing.offline_delay(failures)
                     log.info("retrying in %.1f s", delay)
-                    self._stop.wait(delay)
+                    if self._retry.wait(delay):
+                        self._retry.clear()
+                        failures = 0
         except _Stopped:
             pass
         except MailboxError as error:
@@ -1585,6 +1669,7 @@ class Mailbox:
         query = {"session": session, "after": cursor, "hold": _decimal(self.timing.hold)}
         if withdrawals:
             query["withdrawals"] = 1
+        set_opens = self._set_opens
         result = self._call("GET", "wait", query=query, read_timeout=self.timing.wait_timeout,
                             track=self._track_wait)
         pending = result.get("pending")
@@ -1592,7 +1677,8 @@ class Mailbox:
             raise Offline("could not read the mailbox server's response")
         if withdrawals:
             self._offer_withdrawals(result, deliver)
-        return sorted(p["id"] for p in pending)
+        self._report_switches(result, set_opens)
+        return sorted(p["id"] for p in pending), result.get("mail")
 
     def _drain(self, deliver, withdrawals):
         """Read until a batch holds nothing new and hand on each new message.
@@ -1601,7 +1687,7 @@ class Mailbox:
         highest, seen, complete = FIRST_ID, set(), False
         while not self._stop.is_set():
             with self._lock:
-                acks = self._acks
+                acks, set_opens = self._acks, self._set_opens
             body = {"limit": self.timing.read_batch}
             if withdrawals:
                 body["withdrawals"] = True
@@ -1612,6 +1698,10 @@ class Mailbox:
             messages = [Message.from_json(m) for m in batch]
             if withdrawals:
                 self._offer_withdrawals(result, deliver)
+            self._report_switches(result, set_opens)
+            self._read_off = not batch and result.get("mail") not in (None, "open")
+            if self._read_off:
+                break
             complete = result["remaining"] == 0
             new = []
             with self._lock:
@@ -1773,14 +1863,14 @@ def _finish_open_workers():
 
 
 class AsyncMailbox:
-    """The same calls as coroutines. With no supplied executor, send, enrol_key, withdraw,
-    delivery, set_activity, list, read and resend_outbox share one owned worker. A second worker
+    """The same calls as coroutines. With no supplied executor, send, enrol_key, withdraw, delivery,
+    set_activity, set_open, list, read and resend_outbox share one owned worker. A second worker
     handles public ack calls. A third handles withdrawal confirmations, including their internal
     ack, and stores handed-on ids when state_dir is set. A supplied executor handles those three
     groups instead. Each check and sign_confirmation uses its own worker even with a supplied
     executor. The receive loop has a separate thread. Without state_dir, handoff bookkeeping
-    runs on the event loop, as do on_state, on_withdrawn and close's polling. The event loop's
-    default executor is never used."""
+    runs on the event loop, as do on_state, on_switch, on_withdrawn and close's polling. The event
+    loop's default executor is never used."""
 
     def __init__(self, credentials, state_dir=None, *, executor=None, **kwargs):
         if executor is not None and not isinstance(executor, Executor):
@@ -1830,6 +1920,9 @@ class AsyncMailbox:
     async def set_activity(self, value):
         return await self._run(self.mailbox.set_activity, value)
 
+    async def set_open(self, open):
+        return await self._run(self.mailbox.set_open, open)
+
     async def list(self):
         return await self._run(self.mailbox.list)
 
@@ -1863,7 +1956,7 @@ class AsyncMailbox:
             future.add_done_callback(lambda _: self.mailbox._not_handed([item]))
             raise
 
-    async def messages(self, session, on_state=None, on_withdrawn=None):
+    async def messages(self, session, on_state=None, on_withdrawn=None, on_switch=None):
         """Yield messages from the receive loop. Ending the iteration early, by break or by
         cancelling the task, stops the receive thread. Revoked and InUse are raised here."""
         if inspect.iscoroutinefunction(on_withdrawn):
@@ -1887,12 +1980,14 @@ class AsyncMailbox:
             with contextlib.suppress(RuntimeError):  # the loop is closed
                 loop.call_soon_threadsafe(accept, item)
 
-        def state(value):
-            if on_state:
+        def on_loop(callback):
+            def call(value):
                 with contextlib.suppress(RuntimeError):
-                    loop.call_soon_threadsafe(on_state, value)
+                    loop.call_soon_threadsafe(callback, value)
+            return callback and call
 
-        box._start(session, put, state, on_end=lambda: put(end), withdrawals=on_withdrawn is not None)
+        box._start(session, put, on_loop(on_state), on_end=lambda: put(end), withdrawals=on_withdrawn is not None,
+                   on_switch=on_loop(on_switch))
         try:
             while True:
                 item = await inbox.get()

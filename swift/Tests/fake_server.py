@@ -373,6 +373,9 @@ def main():
             fake.tokens.pop(args["token"], None)
             fake.wake.notify_all()
             return None
+        if op == "switch":
+            fake.switch(args["address"], **args["off"])
+            return None
         if op == "unread":
             return len(fake.unread(args["address"]))
         if op == "mark_seen":  # every message to the address counts as fetched before
