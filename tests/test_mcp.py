@@ -118,7 +118,8 @@ class Server(FakeCase):
                 read = self.tool(rpc, "mailbox_read", **args)[1]
                 self.assertEqual((read["messages"], read["mail"], read["notice"]), ([], "closed", listing["notice"]))
                 err, out = self.tool(rpc, "mailbox_send", to=["one"], text="hello", **args)
-                self.assertEqual((err, out), (True, {"error": "refused: " + listing["notice"]}))
+                self.assertEqual((err, out), (True, {"error": "refused: " + listing["notice"],
+                                                     "reason": "sender_closed"}))
                 self.assertEqual(self.tool(rpc, "mailbox_switch", open=True, **args),
                                  (False, {"mail": "open", "closed": False}))
                 self.assertFalse(self.tool(rpc, "mailbox_send", to=["one"], text="hello", **args)[0])

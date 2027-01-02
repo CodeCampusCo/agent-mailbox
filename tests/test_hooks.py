@@ -281,36 +281,35 @@ class Monitor(FakeCase):
         result = subprocess.run(cmd, capture_output=True, text=True, env=env)
         self.assertEqual(result.stdout.strip(), mb.ANNOUNCE.format(frm="lead@owner"))
 
-    def test_mail_is_rung_once_more_after_a_switch_on(self):
+    def test_mail_is_rung_for_when_the_ring_after_a_switch_on_fails(self):
         self.provision("one@owner")
-        sender = self.redeem("lead@owner")
-        mb.join("one", "claude-code", str(os.getpid()))
-        rings, stop = [], threading.Event()
+        sender, key, mail = self.redeem("lead@owner"), str(os.getpid()), self.fake.agents["one@owner"]
+        self.wire("send", {"to": ["one"], "text": "x", "client_id": "x"}, sender)
+        for agent in ("claude-code", "agy"):
+            with self.subTest(agent=agent):
+                mb.join("one", agent, key, force=True)
+                mb.save_session(agent, key, dict(mb.session_state(agent, key), conversation="c"))
+                rings, stop = [], threading.Event()
 
-        def send(text):
-            return self.wire("send", {"to": ["one"], "text": text, "client_id": text}, sender)[1]["id"]
+                def ring(*_):
+                    rings.append("ring")
+                    if len(rings) == 2:
+                        if agent == "agy":
+                            wait_for(lambda: not mail["announce_all"])
+                        raise OSError("ring failed")
 
-        def waits():
-            return sum(path == "/api/wait" for _, path, _ in self.fake.calls)
-
-        loop = threading.Thread(target=mb.wake_loop, args=(
-            "claude-code", str(os.getpid()), lambda _, items: rings.append([item["id"] for item in items]), stop.wait))
-        loop.start()
-        try:
-            first = send("first")
-            self.assertTrue(wait_for(lambda: rings == [[first]]))
-            for count in (2, 3):
-                self.assertTrue(wait_for(lambda: self.fake.active))
-                self.fake.switch("one@owner", paused=True)
-                self.fake.switch("one@owner", paused=False)
-                before = waits()
-                self.assertTrue(wait_for(lambda: waits() >= before + 3))
-                self.assertEqual(rings, [[first]] * count)
-            second = send("second")
-            self.assertTrue(wait_for(lambda: rings[-1] == [second]))
-        finally:
-            stop.set()
-            loop.join(5)
+                with mock.patch.object(mb, "POLL_S", 0.02), contextlib.redirect_stderr(io.StringIO()):
+                    loop = threading.Thread(target=mb.wake_loop, args=(agent, key, ring, stop.wait))
+                    loop.start()
+                    try:
+                        self.assertTrue(wait_for(lambda: len(rings) == 1 and self.fake.active))
+                        self.fake.switch("one@owner", paused=True)
+                        self.fake.switch("one@owner", paused=False)
+                        self.assertTrue(wait_for(lambda: len(rings) >= 3))
+                        self.assertTrue(wait_for(lambda: self.fake.active and not mail["announce_all"]))
+                    finally:
+                        stop.set()
+                        loop.join(5)
 
     def test_watch_without_a_usable_claude_pid_is_unbound(self):
         out = io.StringIO()

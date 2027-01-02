@@ -44,6 +44,7 @@ API_ERRORS = {
 
 class MailboxError(Exception):
     code = 1
+    reason = None  # the server's code, when a switch caused a refusal
 
 
 class Usage(MailboxError):
@@ -56,7 +57,6 @@ class NotJoined(MailboxError):
 
 class Refused(MailboxError):
     code = 3
-    reason = None  # the server's, when a switch caused the refusal
 
 
 class Held(MailboxError):
@@ -69,6 +69,10 @@ class Offline(MailboxError):
 
 class Revoked(Refused):
     pass
+
+
+def failure(error):
+    return {"error": str(error)} | ({"reason": error.reason} if error.reason else {})
 
 
 def hub_dir():
@@ -224,7 +228,9 @@ def request(url, route, token=None, body=None, query=None, timeout=5):
                 if code in API_ERRORS.get(error.code, ()) and isinstance(message, str):
                     message = redact(message, (token, body.get("code") if route == "redeem" else None))
                     refusal = Refused(f"{code}: {message}")
-                    refusal.reason = result.get("reason")
+                    reason = result.get("reason")
+                    if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,64}", reason):
+                        refusal.reason = reason
                     raise refusal from None
             except (KeyError, ValueError, TypeError, OSError, http.client.HTTPException):
                 pass
@@ -386,6 +392,9 @@ def send(address, to, body):
                 raise Offline("invalid send response")
             return result
         except MailboxError as error:
+            # The server looks for a stored send before the switches, so this one was not stored.
+            if error.reason:
+                raise
             if attempt:
                 raise Offline("mailbox send could not be confirmed by the server") from None
             if not isinstance(error, Offline):
@@ -422,19 +431,6 @@ def pending(agent, key, state, after=None, hold=0):
             if result.get("address") != address:
                 raise Offline("invalid join response from the mailbox server")
     return api(address, "wait", query=query, timeout=timeout)["pending"]
-
-
-def unrepeated(items, cursor, replays, key):
-    """The items to ring for. After a switch-on two waits in a row may ignore the cursor: the first
-    announces mail again, and the second only repeats it. `replays` holds the keys after the first."""
-    if cursor is None or all(item["id"] > cursor for item in items):
-        replays.discard(key)
-        return items
-    if key not in replays:
-        replays.add(key)
-        return items
-    replays.discard(key)
-    return [item for item in items if item["id"] > cursor]
 
 
 def announcements(items):
@@ -748,7 +744,7 @@ class McpServer:
             except KeyError as e:
                 out, err = {"error": f"missing argument or response field: {e.args[0]}"}, True
             except MailboxError as e:
-                out, err = {"error": str(e)}, True
+                out, err = failure(e), True
             except (OSError, ValueError, TypeError):
                 out, err = {"error": "mailbox request failed"}, True
             if tool == "mailbox_read" and not err:
@@ -1038,7 +1034,7 @@ def background(call, *args):
 
 
 def wake_loop(agent, key, ring, pause, once=False):
-    cursors, replays, delay, reported = {}, set(), POLL_S, False
+    cursors, delay, reported = {}, POLL_S, False
     next_wait = None
     while True:
         ahead, next_wait = next_wait, None
@@ -1050,7 +1046,6 @@ def wake_loop(agent, key, ring, pause, once=False):
                     items = ahead[1].result()
                 else:
                     items = pending(agent, key, state, cursors.get(current), 0 if once else HOLD_S)
-                items = unrepeated(items, cursors.get(current), replays, current)
                 if pause(0):
                     return
                 latest = session_state(agent, key)
@@ -1058,6 +1053,9 @@ def wake_loop(agent, key, ring, pause, once=False):
                     after = max(item["id"] for item in items)
                     if agent == "agy" and not once:
                         next_wait = current, background(pending, agent, key, latest, after, HOLD_S)
+                    # After a failed ring, ask for all unread mail: the wait ahead may have used up
+                    # the announcement that a switch-on makes past the cursor.
+                    cursors.pop(current, None)
                     ring(latest, items)
                     cursors[current] = after
                 delay = 0
@@ -1065,7 +1063,6 @@ def wake_loop(agent, key, ring, pause, once=False):
                 delay = POLL_S
         except (OSError, MailboxError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
             next_wait = None
-            replays.clear()
             if agent == "agy" and not reported and not isinstance(error, (Offline, Revoked)):
                 reported = True
                 with contextlib.suppress(OSError, ValueError):
@@ -1295,7 +1292,6 @@ class CodexWatcher:
         self.connect = connect or (lambda **kwargs: AppServer(control_socket(), 2, **kwargs))
         self.fd, self.reported = None, False
         self.inflight, self.rings, self.cursors, self.retry = {}, {}, {}, {}
-        self.replays = set()
         self.loaded, self.load_changes = {}, {}
         self.load_lock, self.stop = threading.Lock(), threading.Event()
         self.discovery = self.discovery_socket = None
@@ -1440,7 +1436,7 @@ class CodexWatcher:
             if not self._still(tid, state):
                 continue
             try:
-                items = unrepeated(future.result(), self.cursors.get(identity), self.replays, identity)
+                items = future.result()
                 if items:
                     after = max(item["id"] for item in items)
                     if self.confirmed(tid):
@@ -1464,14 +1460,14 @@ class CodexWatcher:
                     continue
             except Exception as error:
                 self._backoff(identity, error)
-            # The replacement used a tentative cursor. Fetch again from the committed one.
+            # Ask for all unread mail: the replacement may have used up the announcement that a
+            # switch-on makes past the cursor.
             self.inflight.pop(tid, None)
-            self.replays.discard(identity)
+            self.cursors.pop(identity, None)
 
     def _backoff(self, identity, error):
         delay = min(30, max(POLL_S, self.retry.get(identity, (0, 0))[1] * 2))
         self.retry[identity] = time.monotonic() + delay, delay
-        self.replays.discard(identity)
         if not isinstance(error, (Offline, Revoked)):
             self._report(error)
 
@@ -1580,7 +1576,7 @@ def main(argv=None):
         err = error
     except (OSError, KeyError, TypeError, ValueError):
         err = Offline("could not use mailbox settings or read the server response")
-    _out({"error": str(err)})
+    _out(failure(err))
     print(f"mailbox: {err}", file=sys.stderr)
     return err.code
 

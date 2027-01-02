@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fake_appserver import FakeAppServer
-from fake_mailbox import FakeMailbox
+from fake_mailbox import Fault, FakeMailbox
 from hubcase import HubCase, mb
 
 
@@ -366,6 +366,28 @@ class Client(FakeCase):
         self.assertEqual(self.call("read", key="t2")[1]["messages"], [])
         self.assertEqual(self.call("list", key="t2")[1]["unread"], 0)
         self.assertEqual(len(self.fake.unread("two@owner")), 1)
+
+    def test_a_switch_refusal_is_reported_after_a_lost_connection(self):
+        for address in ("lead@owner", "one@owner"):
+            self.assertEqual(self.login(address), 0)
+        self.assertFalse(self.call("join", address="lead")[0])
+        self.fake.switch("one@owner", closed=True)
+        request, attempts = mb.request, []
+
+        def lose_the_first(*args, **kwargs):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise mb.Offline("lost")
+            return request(*args, **kwargs)
+
+        with patch.object(mb, "request", lose_the_first):
+            err, out = self.call("send", to=["one"], text="x")
+        self.assertEqual((err, out["reason"], len(attempts)), (True, "recipient_closed", 2))
+        self.assertIn("closed its mailbox", out["error"])
+        for reason in ("Not a code", ["sender_closed"], "x" * 65):
+            fault = Fault(403, "refused", "no", reason=reason)
+            with self.subTest(reason=reason), patch.object(self.fake, "send", side_effect=fault):
+                self.assertEqual(self.call("send", to=["one"], text="x"), (True, {"error": "refused: no"}))
 
     def test_display_names_are_bounded_and_never_used_to_announce(self):
         self.login("one@owner")
