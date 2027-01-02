@@ -118,8 +118,9 @@ extension Mailbox {
 
     /// Opens or closes this agent's own mailbox and returns the switches after the call: `mail` is
     /// still `.paused` while the owner has switched the agent off. Makes one attempt: after
-    /// `offline` the switch may or may not have changed, and `list()` says which. After each call a
-    /// loop's `onSwitch` is told the server's state again, changed or not.
+    /// `offline` the switch may or may not have changed, and `list()` says which. An application
+    /// that shows the switch shows only what `onSwitch` tells it: a running loop calls it after each
+    /// `setOpen(_:)`, changed or not.
     @discardableResult
     public func setOpen(_ open: Bool) async throws -> SwitchState {
         defer {

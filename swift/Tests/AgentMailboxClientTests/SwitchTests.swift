@@ -159,14 +159,14 @@ final class SwitchTests: FakeCase {
     }
 
     func testAReadWhileOffSaysNothingOfUnreadMail() async throws {
-        let sent = try (0..<3).map { try send("lead@owner", "robot", "\($0)") }
+        let sent = try (0..<4).map { try send("lead@owner", "robot", "\($0)") }
         try fake.markSeen()
         var timing = fastTiming()
         timing.readBatch = 2
         let robot = try await box(timing: timing)
         let other = try await box()
         let consumer = try consume(robot)
-        let stuck = Unreachable(count: 1, highestID: sent[2])
+        var stuck = Unreachable(count: 2, highestID: sent[3])
         var reached = await until { robot.unreachable == stuck && consumer.ids.count == 2 }
         XCTAssertTrue(reached)
         for last in [false, true] {
@@ -178,9 +178,15 @@ final class SwitchTests: FakeCase {
             XCTAssertEqual(robot.unreachable, stuck)
             if last {
                 try await other.ack(sent)
+            } else {
+                try await robot.ack([sent[3]])
+                stuck = Unreachable(count: 1, highestID: sent[2])  // only the acked id is gone
+                reached = await until { robot.unreachable == stuck }
+                XCTAssertTrue(reached)
             }
             try flip(["paused": false])
-            reached = await until { robot.unreachable == (last ? nil : stuck) }
+            let expected = last ? nil : stuck
+            reached = await until { robot.unreachable == expected }
             XCTAssertTrue(reached)
         }
         XCTAssertEqual(consumer.ids, Array(sent[..<2]))

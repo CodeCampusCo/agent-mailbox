@@ -185,10 +185,9 @@ let messages = try box.messages(session: "my-mac", onSwitch: { state in
   then returns `.paused`, as only the owner can end a pause. `MailState.rawValue` preserves
   unfamiliar values, so a `switch` over it needs a `default`.
 - `onSwitch` is called on the loop's task, at the start and on each change. It is also called after each
-  `setOpen`, changed or not, so the state given last, by either, is the server's (if both reach you
-  together, take the one from `onSwitch`). A change made elsewhere to `.paused` or `.closed` can take
-  one wait hold (50 s) to arrive, and a change to `.open` arrives at once. A reconnect reads the state
-  again. The loop keeps running while the mailbox is off, and `onState` still reports the connection.
+  `setOpen`, changed or not. A change made elsewhere to `.paused` or `.closed` can take one wait hold
+  (50 s) to arrive, and a change to `.open` arrives at once. A reconnect reads the state again. The
+  loop keeps running while the mailbox is off, and `onState` still reports the connection.
 - `list()` reads the state on demand in `Directory.switches`, and each `Agent` has its own `mail`.
   `ReadResult.mail` has it too: unless it is `.open`, an empty `messages` does not mean that no mail waits.
 - A send refused because of a switch throws `refused` with `reason`: `sender_paused`, `sender_closed`,
@@ -196,10 +195,11 @@ let messages = try box.messages(session: "my-mac", onSwitch: { state in
 - An older server throws `unsupported` for `setOpen`, never calls `onSwitch`, and leaves the other
   fields nil.
 
-For a device or app with a switch of its own, show what the server says. Call `setOpen` first and
-move the switch only when it returns. It makes one attempt: on `offline`, leave the switch as it
-was and say that it could not be changed. If the server did change it and only the answer was
-lost, `onSwitch` says so. While `mail` is `.paused`, show that the owner has switched the agent off.
+An application that shows the switch shows only what `onSwitch` tells it. The return of `setOpen`
+says that the call worked. If it throws, leave the switch as it is and say that it could not be
+changed: it makes one attempt, and if only the answer was lost, `onSwitch` tells the new state.
+`onSwitch` follows each call while the loop runs, or once it has reconnected. While `mail` is
+`.paused`, show that the owner has switched the agent off.
 
 ### Urgency, replies, and delivery
 
