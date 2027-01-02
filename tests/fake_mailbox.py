@@ -36,6 +36,16 @@ class LocalHTTPServer(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
+OWN_NOTICE = {
+    "paused": "Your owner has switched this agent off. "
+              "It cannot send or receive mail until its owner switches it on again.",
+    "closed": "This agent has closed its mailbox. "
+              "It cannot send or receive mail until it opens the mailbox again.",
+}
+OFF_STATUS = {
+    "paused": "{} is switched off by its owner; mail cannot be sent to it.",
+    "closed": "{} has closed its mailbox for now; mail cannot be sent to it.",
+}
 STALL = object()
 CUT = object()  # a dropped response: the headers arrive, then the connection closes mid-body
 
@@ -49,6 +59,7 @@ class FakeMailbox:
         self.waiters = Counter()
         self.last_held_wait, self.last_activity, self.token_sources = {}, {}, {}
         self.activities = {}
+        self.opened = Counter()  # times each address became open again
         self.old_server = False
         self.redeem_token = None
         self.redeem_byte_interval = 0
@@ -178,8 +189,37 @@ class FakeMailbox:
         code = code or address
         self.codes[code] = address, self.now() + 600
         self.agents[address] = {"address": address, "display_name": None, "kind": None, "card": None,
-                                "last_seen": None, "active": active, "role": role}
+                                "last_seen": None, "active": active, "role": role,
+                                "paused": False, "closed": False, "announce_all": False}
         return code
+
+    def switch(self, address, **off):
+        """Set the owner's switch (`paused`) or the agent's own (`closed`)."""
+        with self.wake:
+            before = self.mail_state(address)
+            self.agents[address].update(off)
+            if before != "open" and self.mail_state(address) == "open":
+                self.agents[address]["announce_all"] = True
+                self.opened[address] += 1
+                self.wake.notify_all()
+
+    def mail_state(self, address):
+        agent = self.agents[address]
+        return "paused" if agent["paused"] else "closed" if agent["closed"] else "open"
+
+    def mail_status(self, address):
+        mail = self.mail_state(address)
+        if self.old_server:
+            return {}
+        return {"mail": mail} if mail == "open" else {"mail": mail, "notice": OWN_NOTICE[mail]}
+
+    def switches(self, address):
+        return {} if self.old_server else {"mail": self.mail_state(address), "closed": self.agents[address]["closed"]}
+
+    def require_open(self, address):
+        mail = self.mail_state(address)
+        if mail != "open":
+            raise Fault(403, "refused", OWN_NOTICE[mail], reason=f"sender_{mail}")
 
     def revoke(self, token):
         """Revoke one token; a wait it holds ends with 401."""
@@ -200,9 +240,13 @@ class FakeMailbox:
 
     def presence(self, address):
         last_seen = self.agents[address]["last_seen"]
-        live = self.live(address)
+        mail = self.mail_state(address)
+        live = mail == "open" and self.live(address)
         sources = {self.token_sources.get(token, "cli") for token, agent in self.tokens.items() if agent == address}
-        if live:
+        if mail != "open":
+            reach = "offline"
+            status = OFF_STATUS[mail].format(address)
+        elif live:
             reach = "now"
             status = f"{address} is notified right away; it reads mail now, or when its current task ends."
         elif sources == {"grant"}:
@@ -233,7 +277,7 @@ class FakeMailbox:
             self.last_activity[address] = now
 
     def activity(self, address):
-        if self.live(address):
+        if self.mail_state(address) == "open" and self.live(address):
             now = self.now()
             values = {value for key, value in self.activities.items()
                       if key[0] == address and self.leases.get(key, (None, 0))[1] > now}
@@ -253,7 +297,7 @@ class FakeMailbox:
 
     def with_notices(self, result, address, opted_in):
         if opted_in:
-            notices = self.notices(address)[:100]
+            notices = self.notices(address)[:100] if self.mail_state(address) == "open" else []
             for message in notices:
                 message["notice_sent"].add(address)
             result["withdrawn"] = [{"id": message["id"]} for message in notices]
@@ -288,7 +332,7 @@ class FakeMailbox:
         if not self.old_server:
             shapes.update(withdraw=("POST", {"id"}), delivery=("GET", {"id"}),
                           activity=("POST", {"session", "activity"}), check=("POST", {"to", "text"}),
-                          confirm_key=("POST", {"public_key", "proof"}))
+                          confirm_key=("POST", {"public_key", "proof"}), mailbox=("POST", {"open"}))
         verb, required = shapes.get(route, ("", set()))
         if not verb or path != "/api/" + route or route in self.unknown_paths:
             raise Fault(400, "invalid", "Unknown API path")
@@ -300,7 +344,8 @@ class FakeMailbox:
         if route != "redeem":
             if not address:
                 raise Fault(401, "unauthorized")
-            if route in ("activity", "withdraw", "delivery", "check", "confirm_key") and self.agents[address]["role"] != "agent":
+            if (route in ("activity", "withdraw", "delivery", "check", "confirm_key", "mailbox")
+                    and self.agents[address]["role"] != "agent"):
                 raise Fault(403, "refused")
             self.touch(address)
         if method == "POST":
@@ -352,14 +397,21 @@ class FakeMailbox:
             return {"address": address}
         if route == "send":
             return self.send(address, args)
+        if route == "mailbox":
+            if not isinstance(args["open"], bool):
+                raise Fault(400, "invalid", "open must be a boolean")
+            self.switch(address, closed=not args["open"])
+            return self.switches(address)
         if route == "check":
+            self.require_open(address)
             return self.check_responses.pop(0) if self.check_responses else {"check": None}
         if route == "list":
             return {"agents": [{k: agent[k] for k in ("display_name", "kind", "card")}
-                               | self.presence(addr) | ({} if self.old_server else {"activity": self.activity(addr)})
+                               | self.presence(addr) | ({} if self.old_server else
+                                                          {"activity": self.activity(addr), "mail": self.mail_state(addr)})
                                for addr, agent in sorted(self.agents.items())
                                if self.visible(address, addr) and agent["active"] and agent["role"] == "agent"],
-                    "unread": len(self.unread(address))}
+                    "unread": len(self.unread(address)), **self.switches(address), **self.mail_status(address)}
         if route == "activity":
             value = args["activity"]
             if value not in ("idle", "working", "waiting", None):
@@ -371,6 +423,8 @@ class FakeMailbox:
             return {"activity": value}
         if route in ("withdraw", "delivery"):
             message = self.message(args["id"])
+            if route == "withdraw":
+                self.require_open(address)
             if message is None or message["from"] != address:
                 raise Fault(400, "invalid", "Unknown message id")
             if route == "delivery":
@@ -390,6 +444,9 @@ class FakeMailbox:
             limit = args.get("limit", 50)
             if type(limit) not in (int, float) or not 1 <= limit <= 2**53 - 1 or limit != int(limit):
                 raise Fault(400, "invalid")
+            opted_in = not self.old_server and args.get("withdrawals") is True
+            if self.mail_state(address) != "open":
+                return self.with_notices({"messages": [], "remaining": 0, **self.mail_status(address)}, address, opted_in)
             limit = min(int(limit), 100)
             unread = sorted(self.unread(address), key=lambda m: (address in m["seen"], m["id"]))
             messages = []
@@ -402,8 +459,8 @@ class FakeMailbox:
                     messages[-1].update(urgency=m["urgency"], re=m["re"])
                     if "check" in m:
                         messages[-1]["check"] = m["check"]
-            return self.with_notices({"messages": messages, "remaining": max(0, len(unread) - limit)},
-                                     address, not self.old_server and args.get("withdrawals") is True)
+            return self.with_notices({"messages": messages, "remaining": max(0, len(unread) - limit),
+                                      **self.mail_status(address)}, address, opted_in)
         if route == "mark_read":
             if self.fail_mark:
                 raise Fault(503, "unavailable")
@@ -577,6 +634,7 @@ class FakeMailbox:
             raise Fault(400, "invalid")
         if size > 16384:
             raise Fault(413, "too_large")
+        self.require_open(address)
         if has_parent and (parent is None or (parent["from"] != address and
                            (address not in parent["to"] or
                             (parent["withdrawn_at"] and address not in parent["seen"])))):
@@ -587,6 +645,11 @@ class FakeMailbox:
                 raise Fault(404, "unknown_address", f"Unknown address: {redacted}")
             if not self.agents[target]["active"] or self.agents[target]["role"] != "agent":
                 raise Fault(403, "refused", target)
+        for target in to:
+            mail = self.mail_state(target)
+            if mail != "open":
+                raise Fault(403, "refused", OFF_STATUS[mail].format(target), reason=f"recipient_{mail}")
+        for target in to:
             if sum(m["from"] == address for m in self.unread(target)) >= 100:
                 raise Fault(429, "recipient_full", target)
         owner = address.split("@")[1]
@@ -651,6 +714,8 @@ class FakeMailbox:
         opted_in = not self.old_server and args.get("withdrawals") == "1"
         if self.cut_waits:
             return CUT
+        if not hold:
+            self.require_open(address)
         key = address, args["session"]
         sessions = self.live_sessions(address)
         if sessions and key[1] not in sessions:
@@ -661,18 +726,25 @@ class FakeMailbox:
             if self.leases.get(key, (None, 0))[1] <= self.now():
                 self.activities.pop(key, None)
             self.leases[key] = token, self.now() + 60
+        opened = self.opened[address]
+        if self.agents[address]["announce_all"] and self.mail_state(address) == "open":
+            after, self.agents[address]["announce_all"] = "0000000000000000", False
+
         def pending():
+            if self.mail_state(address) != "open":
+                return []
             fields = ("id", "from") if self.old_server else ("id", "from", "urgency", "re")
             return [{field: m[field] for field in fields}
                     | ({"check": m["check"]} if not self.old_server and "check" in m else {})
                     for m in self.unread(address) if m["id"] > after]
 
         def unsent():
-            return opted_in and any(address not in m["notice_sent"] for m in self.notices(address))
+            return opted_in and self.mail_state(address) == "open" and any(
+                address not in m["notice_sent"] for m in self.notices(address))
 
         initial = pending()
         if initial or not hold or unsent():
-            return self.with_notices({"pending": initial}, address, opted_in)
+            return self.with_notices({"pending": initial, **self.switches(address)}, address, opted_in)
         if self.stall_wait:
             self.stall_wait = False
             return STALL
@@ -685,11 +757,14 @@ class FakeMailbox:
                 if self.drop_wait:
                     self.drop_wait -= 1
                     return CUT
+                reopened = self.opened[address] != opened and self.mail_state(address) == "open"
+                if reopened:  # announce_all stays for the next wait, as this one's client may be gone
+                    after = "0000000000000000"
                 items = pending()
                 left = until - time.monotonic()
-                if items or left <= 0 or unsent():
+                if items or left <= 0 or unsent() or reopened:
                     self.touch(address)
-                    return self.with_notices({"pending": items}, address, opted_in)
+                    return self.with_notices({"pending": items, **self.switches(address)}, address, opted_in)
                 self.wake.wait(left)
             return None
         finally:

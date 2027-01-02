@@ -178,26 +178,26 @@ class FakeContract(FakeCase):
             body = {"to": ["one"], "text": "hi", "client_id": "first", "from": "guest@other"}
             sent = keys(self.wire("send", body, lead), "id recipients")
             self.assertEqual(set(sent["recipients"][0]), {"address", "live", "last_seen", "reach", "status"})
-            pending = keys(waiting.result(), "pending")["pending"]
+            pending = keys(waiting.result(), "pending mail closed")["pending"]
         self.assertEqual(pending, [{"id": sent["id"], "from": "lead@owner", "urgency": "normal", "re": None}])
         self.assertEqual(self.wire("send", body, lead), (200, sent))
         self.assertEqual(keys(self.wire("wait", token=one, session="a", hold=0, after=sent["id"]),
-                              "pending")["pending"], [])
+                              "pending mail closed")["pending"], [])
         error(self.wire("send", dict(body, text="changed"), lead), 400, "invalid")
         error(self.wire("send", dict(body, client_id="bad", to=["one", "missing"]), lead), 404, "unknown_address")
         error(self.wire("send", dict(body, client_id="external", to=["guest@other"]), lead), 404, "unknown_address")
         error(self.wire("send", dict(body, client_id="big", text="🙂" * 4097), lead), 413, "too_large")
         self.assertEqual(keys(self.wire("mark_read", {"ids": [sent["id"]]}, one), "marked")["marked"], 0)
-        got = keys(self.wire("read", {"limit": 1}, one), "messages remaining")["messages"]
+        got = keys(self.wire("read", {"limit": 1}, one), "messages remaining mail")["messages"]
         self.assertEqual(len(got), 1)
         self.assertEqual(set(got[0]), set("id from from_name to sent_at text seen_before urgency re".split()))
         self.assertFalse(got[0]["seen_before"])
         self.assertTrue(self.wire("read", {}, one)[1]["messages"][0]["seen_before"])
         self.assertEqual(self.wire("mark_read", {"ids": [sent["id"]]}, one)[1], {"marked": 1})
         self.assertEqual(self.wire("mark_read", {"ids": [sent["id"]]}, one)[1], {"marked": 0})
-        listed = keys(self.wire("list", token=one), "agents unread")
+        listed = keys(self.wire("list", token=one), "agents unread mail closed")
         self.assertEqual(set(listed["agents"][0]),
-                         set("address display_name kind live last_seen card reach status activity".split()))
+                         set("address display_name kind live last_seen card reach status activity mail".split()))
         self.fake.storage_full = True
         error(self.wire("send", dict(body, client_id="full"), lead), 507, "storage_full")
         self.fake.storage_full = False
@@ -208,6 +208,45 @@ class FakeContract(FakeCase):
             self.assertEqual(self.wire("send", dict(body, client_id=str(i)), lead)[0], 200)
         error(self.wire("send", dict(body, client_id="cap"), lead), 429, "recipient_full")
 
+
+    def test_switches_answer_as_the_server_does(self):
+        lead, one = self.redeem("lead@owner"), self.redeem("one@owner")
+        mid = self.wire("send", {"to": ["one"], "text": "before", "client_id": "a"}, lead)[1]["id"]
+        self.assertEqual(self.wire("mailbox", {"open": "no"}, one)[0], 400)
+        self.assertEqual(self.wire("mailbox", {"open": False}, one), (200, {"mail": "closed", "closed": True}))
+        refused = self.wire("send", {"to": ["lead", "one"], "text": "x", "client_id": "b"}, lead)
+        self.assertEqual((refused[0], refused[1]["reason"]), (403, "recipient_closed"))
+        self.fake.switch("one@owner", paused=True)
+        self.assertEqual(self.wire("mailbox", {"open": False}, one), (200, {"mail": "paused", "closed": True}))
+        for route, body in (("send", {"to": ["lead"], "text": "x", "client_id": "c"}),
+                            ("check", {"to": ["lead"], "text": "x"}), ("withdraw", {"id": mid})):
+            refused = self.wire(route, body, one)
+            self.assertEqual((refused[0], refused[1]["reason"]), (403, "sender_paused"), route)
+        self.assertEqual(self.wire("wait", token=one, session="a", hold=0)[1]["reason"], "sender_paused")
+        read = self.wire("read", {"withdrawals": True}, one)[1]
+        self.assertEqual((read["messages"], read["remaining"], read["withdrawn"], read["mail"]), ([], 0, [], "paused"))
+        self.assertIn("owner", read["notice"])
+        listed = self.wire("list", token=lead)[1]
+        row = next(agent for agent in listed["agents"] if agent["address"] == "one@owner")
+        self.assertEqual((listed["mail"], row["mail"], row["reach"], row["activity"]), ("open", "paused", "offline", None))
+        self.assertIn("switched off by its owner", row["status"])
+
+        def wait():
+            answer = self.wire("wait", token=one, session="a", hold=5, after=mid)[1]
+            return [item["id"] for item in answer["pending"]], answer["mail"], answer["closed"]
+
+        self.assertEqual(wait(), ([], "paused", True))
+        self.fake.hold = 5
+        with ThreadPoolExecutor() as pool:
+            waiting = pool.submit(wait)
+            self.assertTrue(wait_for(lambda: self.fake.active))
+            self.fake.switch("one@owner", paused=False)
+            self.assertEqual(self.wire("list", token=one)[1]["mail"], "closed")
+            self.assertEqual(self.wire("mailbox", {"open": True}, one), (200, {"mail": "open", "closed": False}))
+            self.assertEqual(waiting.result(), ([mid], "open", False))
+        self.fake.hold = 0.1
+        self.assertEqual(wait(), ([mid], "open", False))
+        self.assertEqual(wait(), ([], "open", False))
 
     def test_updating_revoking_one_token_and_dropped_mark_response(self):
         lead, one = self.redeem("lead@owner"), self.redeem("one@owner")
