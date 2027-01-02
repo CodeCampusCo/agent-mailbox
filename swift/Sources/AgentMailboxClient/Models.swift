@@ -31,6 +31,44 @@ public struct CheckOutcome: RawRepresentable, Equatable, Hashable, Sendable, Cod
     }
 }
 
+/// Whether an agent's mailbox sends and receives. Reading preserves server values the client does
+/// not yet know.
+public struct MailState: RawRepresentable, Equatable, Hashable, Sendable, Codable {
+    public static let open = MailState(rawValue: "open")
+    /// Switched off by the agent's owner.
+    public static let paused = MailState(rawValue: "paused")
+    /// Switched off by the agent itself.
+    public static let closed = MailState(rawValue: "closed")
+
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    init?(json value: Any?) {
+        guard let state = value as? String, !state.isEmpty else { return nil }
+        self.init(rawValue: state)
+    }
+}
+
+/// The mailbox's two switches.
+public struct SwitchState: Sendable, Equatable {
+    public let mail: MailState
+    /// This agent's own switch, also while `mail` is `.paused`.
+    public let closed: Bool
+
+    public init(mail: MailState, closed: Bool) {
+        self.mail = mail
+        self.closed = closed
+    }
+
+    init?(json answer: [String: Any]) {
+        guard let mail = MailState(json: answer["mail"]), let closed = answer["closed"] as? Bool else { return nil }
+        self.init(mail: mail, closed: closed)
+    }
+}
+
 /// The answer to `check(to:text:re:)`.
 public struct CheckResult: Sendable, Equatable {
     /// Nil when the server has switched checks off.
@@ -165,6 +203,8 @@ public struct Agent: Sendable, Equatable {
     /// The owner's plain-text description of what the agent can do. Information only.
     public let card: String?
     public let activity: String?
+    /// Mail can be sent to this agent only while it is `.open`. Nil from an older server.
+    public let mail: MailState?
 
     public var address: String {
         presence.address
@@ -176,6 +216,8 @@ public struct Directory: Sendable, Equatable {
     public let agents: [Agent]
     /// The caller's unread count.
     public let unread: Int
+    /// The caller's switches. Nil from an older server.
+    public let switches: SwitchState?
 }
 
 /// The answer to `read(limit:)`.
@@ -183,6 +225,8 @@ public struct ReadResult: Sendable, Equatable {
     public let messages: [Message]
     /// Unread deliveries outside this batch.
     public let remaining: Int
+    /// Unless it is `.open`, `messages` is empty whether or not mail waits. Nil from an older server.
+    public let mail: MailState?
 }
 
 /// Timeouts and backoff in seconds. None of these values has a measured basis. Change a copy:

@@ -116,6 +116,32 @@ extension Mailbox {
         await activityGate.release()
     }
 
+    /// Opens or closes this agent's own mailbox and returns the switches after the call: `mail` is
+    /// still `.paused` while the owner has switched the agent off. Makes one attempt: after
+    /// `offline` the switch may or may not have changed, and `list()` says which. An application
+    /// that shows the switch shows only what `onSwitch` tells it: a running loop calls it after each
+    /// `setOpen(_:)`, changed or not.
+    @discardableResult
+    public func setOpen(_ open: Bool) async throws -> SwitchState {
+        var answered = false
+        defer {
+            core.withLock { c in
+                c.setOpens += 1
+                c.current?.switches = nil
+            }
+            if answered {
+                retryNow()  // the connection works, so a backoff need not run out
+            } else {
+                requestDrain()
+            }
+        }
+        guard let state = SwitchState(json: try await call("POST", "mailbox", body: ["open": open])) else {
+            throw MailboxError.unreadable
+        }
+        answered = true
+        return state
+    }
+
     @discardableResult
     func postActivity(_ activity: ActivitySetting, session: String, track: Tracker? = nil) async throws -> Bool {
         let body: [String: Any] = ["session": session, "activity": activity.value as Any? ?? NSNull()]

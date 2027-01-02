@@ -21,6 +21,8 @@ final class PublicNameTests: XCTestCase {
         let _: AgentMailboxClient.Urgency.Type = AgentMailboxClient.Urgency.self
         let _: AgentMailboxClient.CheckOutcome.Type = AgentMailboxClient.CheckOutcome.self
         let _: AgentMailboxClient.CheckResult.Type = AgentMailboxClient.CheckResult.self
+        let _: AgentMailboxClient.MailState.Type = AgentMailboxClient.MailState.self
+        let _: AgentMailboxClient.SwitchState.Type = AgentMailboxClient.SwitchState.self
         let _: AgentMailboxClient.SendResult.Type = AgentMailboxClient.SendResult.self
         let _: AgentMailboxClient.WithdrawResult.Type = AgentMailboxClient.WithdrawResult.self
         let _: AgentMailboxClient.WithdrawResult.Recipient.Type = AgentMailboxClient.WithdrawResult.Recipient.self
@@ -61,7 +63,7 @@ final class PublicNameTests: XCTestCase {
     }
 
     func testVersion() {
-        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.4.0")
+        XCTAssertEqual(AgentMailboxClient.Mailbox.version, "0.5.0")
     }
 
     func testCheckOutcomeUsesSingleStringCoding() throws {
