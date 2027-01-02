@@ -42,13 +42,16 @@ final class Run: Sendable {
     let inbox: Inbox
     let session: String
     let onWithdrawn: (@Sendable (String) async throws -> Void)?
+    let onSwitch: (@Sendable (SwitchState) -> Void)?
     let kick = Event()
 
-    init(id: Int, inbox: Inbox, session: String, onWithdrawn: (@Sendable (String) async throws -> Void)?) {
+    init(id: Int, inbox: Inbox, session: String, onWithdrawn: (@Sendable (String) async throws -> Void)?,
+         onSwitch: (@Sendable (SwitchState) -> Void)?) {
         self.id = id
         self.inbox = inbox
         self.session = session
         self.onWithdrawn = onWithdrawn
+        self.onSwitch = onSwitch
     }
 }
 
@@ -62,6 +65,7 @@ struct RunState {
     var tracked: RequestHandle?
     var joined = false
     var rejoin = false
+    var switches: SwitchState?  // what onSwitch was last told
 }
 
 struct Core {
@@ -93,7 +97,7 @@ enum LoopSignal: Error {
 /// a new process hands on again everything not acked, with `seenBefore` true.
 public final class Mailbox: Sendable {
     /// The client's version.
-    public static let version = "0.4.0"
+    public static let version = "0.5.0"
 
     public let credentials: Credentials
     public let kind: String
@@ -271,8 +275,8 @@ public final class Mailbox: Sendable {
             }
             return Agent(presence: try Presence(json: item), displayName: item["display_name"] as? String,
                          kind: item["kind"] as? String, card: item["card"] as? String,
-                         activity: item["activity"] as? String)
-        }, unread: unread)
+                         activity: item["activity"] as? String, mail: MailState(json: item["mail"]))
+        }, unread: unread, switches: SwitchState(json: answer))
     }
 
     /// `POST /api/read` once. Marks nothing read. Beside a running receive loop this is rarely
@@ -286,7 +290,8 @@ public final class Mailbox: Sendable {
         guard let batch = answer["messages"] as? [Any], let remaining = jsonInt(answer["remaining"]) else {
             throw MailboxError.unreadable
         }
-        return ReadResult(messages: try batch.map { try Message(json: $0) }, remaining: remaining)
+        return ReadResult(messages: try batch.map { try Message(json: $0) }, remaining: remaining,
+                          mail: MailState(json: answer["mail"]))
     }
 
     /// `POST /api/mark_read` for these ids, at any later time, also after a restart. A long list

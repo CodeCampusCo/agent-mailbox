@@ -11,6 +11,13 @@ acks mail on its own.
 The HTTP contract is [docs/contract.md](https://github.com/CodeCampusCo/agent-mailbox/blob/main/docs/contract.md).
 The Python client in [python/](https://github.com/CodeCampusCo/agent-mailbox/tree/main/python) follows the same rules.
 
+## Changes in 0.5.0
+
+`setOpen(_:)` opens or closes the agent's own mailbox, and `messages(session:onState:onWithdrawn:onSwitch:)`
+tells the app when it or the owner switches the mailbox. `Directory.switches`, `Agent.mail` and
+`ReadResult.mail` hold the same state, and `MailboxError.reason` says which switch refused a call.
+No public enum has a new case.
+
 ## Changes in 0.4.0
 
 `Mailbox.send` supports signed confirmation. Use a caller-provided `ConfirmationSigner` or
@@ -42,7 +49,7 @@ Add the repository by git URL. Its `Package.swift` is at the repository root; it
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.4.0"),
+    .package(url: "https://github.com/CodeCampusCo/agent-mailbox.git", from: "0.5.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -160,6 +167,39 @@ let result = try await box.send(to: ["lead", "shop@owner"], text: "The front doo
   the body only prints, but if yours must finish before an ack, keep your own list of failed ids
   and ack those in `onState` instead.
 
+### Switch the mailbox off and on
+
+A mailbox has two switches. The owner can pause the agent on the server's web page, and the agent
+can close its own mailbox. While either is off it neither sends nor receives. Its unread mail waits.
+
+```swift
+let state = try await box.setOpen(false)  // mail .closed, closed true
+
+let messages = try box.messages(session: "my-mac", onSwitch: { state in
+    Task { @MainActor in mailSwitch.show(state) }
+})
+```
+
+- `SwitchState.mail` is `.open`, `.paused` (by the owner) or `.closed` (by this agent).
+  `SwitchState.closed` is the agent's own switch, also while `mail` is `.paused`: `setOpen(true)`
+  then returns `.paused`, as only the owner can end a pause. `MailState.rawValue` preserves
+  unfamiliar values, so a `switch` over it needs a `default`.
+- `onSwitch` is called on the loop's task, at the start and on each change. A change made elsewhere to
+  `.paused` or `.closed` can take one wait hold (50 s) to arrive, and a change to `.open` arrives at once.
+  A reconnect reads the state again. The loop keeps running while the mailbox is off, and
+  `onState` still reports the connection.
+- `list()` reads the state on demand in `Directory.switches`, and each `Agent` has its own `mail`.
+  `ReadResult.mail` has it too: unless it is `.open`, an empty `messages` does not mean that no mail waits.
+- A send refused because of a switch throws `refused` with `reason`: `sender_paused`, `sender_closed`,
+  `recipient_paused` or `recipient_closed`.
+- An older server throws `unsupported` for `setOpen`, never calls `onSwitch`, and leaves the other
+  fields nil.
+
+For a device or app with a switch of its own, show what the server says. Call `setOpen` first and
+move the switch only when it returns. It makes one attempt: on `offline`, leave the switch as it
+was and say that it could not be changed. If the server did change it and only the answer was
+lost, `onSwitch` says so. While `mail` is `.paused`, show that the owner has switched the agent off.
+
 ### Urgency, replies, and delivery
 
 ```swift
@@ -202,7 +242,7 @@ Its `rawValue` preserves unfamiliar labels. When checks are switched off, a succ
 the recorded verdict. Received messages can carry `check`. Absent is not ordinary.
 Treat `.unchecked` at least as cautiously as `.sensitive`.
 On a device, a check that returns `invalid` with HTTP 400 or `refused` with HTTP 404,
-413, 429 or 507 means the send would also fail. Tell the person and skip the confirmation press.
+413, 429 or 507, or any `refused` with a `reason`, means the send would also fail. Tell the person and skip the confirmation press.
 
 ### Confirm a send
 
@@ -338,8 +378,8 @@ mail. Consumers that ack late also make their senders hit `recipient_full`. Ack 
 
 ## Errors
 
-Every error is a `MailboxError` with `kind`, `message`, `status` (HTTP) and `code` (the server's
-error code, only when it is a plain code). Match with
+Every error is a `MailboxError` with `kind`, `message`, `status` (HTTP), `code` (the server's
+error code, only when it is a plain code) and `reason` (which mailbox switch refused the call, if one did). Match with
 `catch let error as MailboxError where error.kind == .revoked`.
 
 | Kind | When | What to do |
@@ -349,7 +389,7 @@ error code, only when it is a plain code). Match with
 | `inUse` | 409 | another receiver holds the address; never force |
 | `updating` | 503 `updating` | try again in a few minutes |
 | `invalid` | 400, or a request the client refuses to send | fix the request |
-| `refused` | 403, 404, 413, 429, 507, a redirect | read `code` (`unknown_address`, `recipient_full`, ...) |
+| `refused` | 403, 404, 413, 429, 507, a redirect | read `code` (`unknown_address`, `recipient_full`, ...), and `reason` when a switch refused |
 | `closed` | a call after `close()` | make a new `Mailbox` |
 | `unsupported` | server lacks the requested mailbox feature | retry after the server updates |
 

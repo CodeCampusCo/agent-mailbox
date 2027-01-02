@@ -266,6 +266,14 @@ extension Mailbox {
     /// iteration, after the consumer asks for another message. Throw to leave a notice owed.
     public func messages(session: String, onState: (@Sendable (ConnectionState) -> Void)? = nil,
                          onWithdrawn: (@Sendable (String) async throws -> Void)?) throws -> Messages {
+        try messages(session: session, onState: onState, onWithdrawn: onWithdrawn, onSwitch: nil)
+    }
+
+    /// Also tells the mailbox's switches: `onSwitch` is called on the loop's own task at the start
+    /// and on each change. An older server has no switches, and it is never called.
+    public func messages(session: String, onState: (@Sendable (ConnectionState) -> Void)? = nil,
+                         onWithdrawn: (@Sendable (String) async throws -> Void)? = nil,
+                         onSwitch: (@Sendable (SwitchState) -> Void)?) throws -> Messages {
         let scalars = session.unicodeScalars
         let allowed = (1...128).contains(scalars.count) && scalars.allSatisfy {
             ("A"..."Z").contains($0) || ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "-"
@@ -281,7 +289,8 @@ extension Mailbox {
                 throw MailboxError(.invalid, "this Mailbox already has a receive loop")
             }
             c.runs += 1
-            let run = Run(id: c.runs, inbox: Inbox(mailbox: self), session: session, onWithdrawn: onWithdrawn)
+            let run = Run(id: c.runs, inbox: Inbox(mailbox: self), session: session, onWithdrawn: onWithdrawn,
+                          onSwitch: onSwitch)
             c.withdrawalsSupported = false
             c.current = RunState(run: run)
             return run
@@ -427,6 +436,29 @@ extension Mailbox {
             throw error
         }
         await activityGate.release()
+    }
+
+    private func reportSwitches(_ answer: [String: Any], run: Run) async throws {
+        guard let onSwitch = run.onSwitch, let mail = MailState(json: answer["mail"]) else { return }
+        var state = SwitchState(json: answer)
+        if state == nil {  // a read has no `closed`, and only `paused` leaves it open
+            if mail == .open || mail == .closed {
+                state = SwitchState(mail: mail, closed: mail == .closed)
+            } else {
+                state = SwitchState(json: try await call("GET", "list", track: tracker(run, interruptible: false)))
+            }
+        }
+        guard let state else { return }
+        let changed = core.withLock { c -> Bool in
+            guard !c.closed, c.current?.run === run, c.current?.stopped == false,
+                  c.current?.switches != state else { return false }
+            c.current?.switches = state
+            return true
+        }
+        if changed {
+            log(.info, "mailbox switches: mail \(state.mail.rawValue), closed \(state.closed)")
+            onSwitch(state)
+        }
     }
 
     private func offerWithdrawals(_ answer: [String: Any], run: Run) throws -> Set<String> {
@@ -670,6 +702,7 @@ extension Mailbox {
             ids.append(id)
         }
         let withdrawn = try offerWithdrawals(answer, run: run)
+        try await reportSwitches(answer, run: run)
         return ids.filter { !withdrawn.contains($0) }.sorted()
     }
 
@@ -689,6 +722,7 @@ extension Mailbox {
                                         track: tracker(run, interruptible: false))
             let batch = try parseRead(answer)
             let withdrawn = try offerWithdrawals(answer, run: run)
+            try await reportSwitches(answer, run: run)
             seen.formUnion(withdrawn)
             complete = batch.remaining == 0
             var fresh: [Message] = []

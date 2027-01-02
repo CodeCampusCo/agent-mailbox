@@ -31,14 +31,18 @@ public struct MailboxError: Error, Sendable, CustomStringConvertible, LocalizedE
     /// The server's error code (`unknown_address`, `recipient_full`, ...), only when it is a plain
     /// code of 1 to 64 characters from a-z and _.
     public let code: String?
+    /// For a refusal by a mailbox switch: `sender_paused`, `sender_closed`, `recipient_paused` or
+    /// `recipient_closed`.
+    public let reason: String?
     /// For an error from `send`, the client ID it used, so you can retry with the same one.
     public internal(set) var clientID: String?
 
-    init(_ kind: Kind, _ message: String, status: Int? = nil, code: String? = nil) {
+    init(_ kind: Kind, _ message: String, status: Int? = nil, code: String? = nil, reason: String? = nil) {
         self.kind = kind
         self.message = message
         self.status = status
         self.code = code
+        self.reason = reason
         self.clientID = nil
     }
 
@@ -62,12 +66,13 @@ let maxResponseBytes = 16 * 1024 * 1024
 /// Map a non-200 answer to an error. Only a plain code that holds no secret is kept, and the
 /// server's message has every secret replaced before it goes into the text.
 func mailboxError(status: Int, body: [String: Any]?, route: String, secrets: [String]) -> MailboxError {
-    var code: String?
+    func plain(_ key: String) -> String? {
+        guard let raw = body?[key] as? String, isPlainCode(raw), redact(raw, secrets) == raw else { return nil }
+        return raw
+    }
+    let code = plain("error")
     var message: String?
     if let body {
-        if let raw = body["error"] as? String, isPlainCode(raw), redact(raw, secrets) == raw {
-            code = raw
-        }
         if let raw = body["message"] as? String {
             message = String(redact(raw, secrets).prefix(500))
         }
@@ -92,7 +97,7 @@ func mailboxError(status: Int, body: [String: Any]?, route: String, secrets: [St
         return MailboxError(.updating, "the mailbox server is updating; try again in a few minutes",
                             status: status, code: code)
     case 400 where code == "invalid" && body?["message"] as? String == "Unknown API path"
-        && ["withdraw", "activity", "delivery", "check", "confirm_key"].contains(route):
+        && ["withdraw", "activity", "delivery", "check", "confirm_key", "mailbox"].contains(route):
         return MailboxError(.unsupported, MailboxError.unsupported.message, status: status, code: code)
     case 400:
         return MailboxError(.invalid, "the mailbox server refused the request as invalid (\(detail))",
@@ -105,7 +110,8 @@ func mailboxError(status: Int, body: [String: Any]?, route: String, secrets: [St
         if status >= 500 && status != 507 {
             return MailboxError(.offline, "the mailbox server failed (HTTP \(status))", status: status, code: code)
         }
-        return MailboxError(.refused, "the mailbox server refused the request (\(detail))", status: status, code: code)
+        return MailboxError(.refused, "the mailbox server refused the request (\(detail))", status: status, code: code,
+                            reason: plain("reason"))
     }
 }
 
