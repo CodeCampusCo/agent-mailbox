@@ -216,12 +216,20 @@ class FakeContract(FakeCase):
         self.assertEqual(self.wire("mailbox", {"open": False}, one), (200, {"mail": "closed", "closed": True}))
         refused = self.wire("send", {"to": ["lead", "one"], "text": "x", "client_id": "b"}, lead)
         self.assertEqual((refused[0], refused[1]["reason"]), (403, "recipient_closed"))
+        self.assertEqual(self.wire("check", {"to": ["lead", "one"], "text": "x"}, lead), refused)
         self.fake.switch("one@owner", paused=True)
         self.assertEqual(self.wire("mailbox", {"open": False}, one), (200, {"mail": "paused", "closed": True}))
         for route, body in (("send", {"to": ["lead"], "text": "x", "client_id": "c"}),
                             ("check", {"to": ["lead"], "text": "x"}), ("withdraw", {"id": mid})):
             refused = self.wire(route, body, one)
             self.assertEqual((refused[0], refused[1]["reason"]), (403, "sender_paused"), route)
+        for route in ("send", "check"):
+            def first_refusal(**fields):
+                answer = self.wire(route, {"to": ["ghost"], "text": " ", "client_id": "d"} | fields, one)
+                return answer[1].get("reason", answer[1]["message"])
+            self.assertEqual(first_refusal(re="nonsense", to=["a@b@c"]), "Invalid message id")
+            self.assertEqual(first_refusal(re="0" * 16), "sender_paused")
+            self.assertEqual(first_refusal(re="0" * 16, to=["a@b@c"]), "invalid")
         self.assertEqual(self.wire("wait", token=one, session="a", hold=0)[1]["reason"], "sender_paused")
         read = self.wire("read", {"withdrawals": True}, one)[1]
         self.assertEqual((read["messages"], read["remaining"], read["withdrawn"], read["mail"]), ([], 0, [], "paused"))
