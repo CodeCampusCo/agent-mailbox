@@ -269,8 +269,8 @@ extension Mailbox {
         try messages(session: session, onState: onState, onWithdrawn: onWithdrawn, onSwitch: nil)
     }
 
-    /// Also tells the mailbox's switches: `onSwitch` is called on the loop's own task at the start
-    /// and on each change. An older server has no switches, and it is never called.
+    /// Also tells the mailbox's switches: `onSwitch` is called on the loop's own task at the start,
+    /// on each change and after each `setOpen(_:)`. An older server has no switches, and it is never called.
     public func messages(session: String, onState: (@Sendable (ConnectionState) -> Void)? = nil,
                          onWithdrawn: (@Sendable (String) async throws -> Void)? = nil,
                          onSwitch: (@Sendable (SwitchState) -> Void)?) throws -> Messages {
@@ -397,6 +397,10 @@ extension Mailbox {
         core.withLock { c in c.current?.run === run && c.current?.wake == true }
     }
 
+    private func wasReadOff(_ run: Run) -> Bool {
+        core.withLock { c in c.current?.run === run && c.current?.readOff == true }
+    }
+
     private func needsActivityRejoin(_ run: Run, leaseAt: Double) -> Bool {
         let expired = hooks.continuousNow() - leaseAt >= 60
         return core.withLock { c in
@@ -438,7 +442,9 @@ extension Mailbox {
         await activityGate.release()
     }
 
-    private func reportSwitches(_ answer: [String: Any], run: Run) async throws {
+    /// Tells `onSwitch` what `answer` says, unless a `setOpen(_:)` ended since it was asked for:
+    /// `setOpens` is the count from before the request.
+    func reportSwitches(_ answer: [String: Any], run: Run, setOpens: Int) async throws {
         guard let onSwitch = run.onSwitch, let mail = MailState(json: answer["mail"]) else { return }
         var state = SwitchState(json: answer)
         if state == nil {  // a read has no `closed`, and only `paused` leaves it open
@@ -451,12 +457,13 @@ extension Mailbox {
         guard let state else { return }
         let changed = core.withLock { c -> Bool in
             guard !c.closed, c.current?.run === run, c.current?.stopped == false,
-                  c.current?.switches != state else { return false }
+                  c.setOpens == setOpens, c.current?.switches != state else { return false }
             c.current?.switches = state
             return true
         }
         if changed {
-            log(.info, "mailbox switches: mail \(state.mail.rawValue), closed \(state.closed)")
+            let known = [.open, .paused, .closed].contains(state.mail)
+            log(.info, "mailbox switches: mail \(known ? state.mail.rawValue : "unknown"), closed \(state.closed)")
             onSwitch(state)
         }
     }
@@ -599,7 +606,7 @@ extension Mailbox {
                         continue
                     }
                     let started = hooks.continuousNow()
-                    let pending = try await wait(run, cursor: cursor)
+                    let (pending, mail) = try await wait(run, cursor: cursor)
                     leaseAt = started
                     // Only a wait that completes resets the backoff and reports ok. A drain can
                     // pass where a proxy cuts every long poll, so it must not reset either one.
@@ -607,11 +614,13 @@ extension Mailbox {
                     failures = 0
                     degraded = false
                     _ = takeRetry(run)
-                    if let top = pending.last {
+                    if !pending.isEmpty || (wasReadOff(run) && mail == .open) {
                         let (highest, seen, complete) = try await drain(run)
                         await hooks.afterWait?()
-                        afterWait(pending, seen: seen, complete: complete)
-                        cursor = max(cursor, highest, top)
+                        if !wasReadOff(run) {
+                            afterWait(pending, seen: seen, complete: complete)
+                            cursor = max(cursor, highest, pending.last ?? firstID)
+                        }
                     }
                 } catch LoopSignal.interrupted {
                     needDrain = true
@@ -683,12 +692,13 @@ extension Mailbox {
         run.inbox.end(failure)
     }
 
-    func wait(_ run: Run, cursor: String) async throws -> [String] {
+    func wait(_ run: Run, cursor: String) async throws -> ([String], MailState?) {
         var query = [URLQueryItem(name: "session", value: run.session), URLQueryItem(name: "after", value: cursor),
                      URLQueryItem(name: "hold", value: timing.holdText)]
         if run.onWithdrawn != nil {
             query.append(URLQueryItem(name: "withdrawals", value: "1"))
         }
+        let setOpens = core.withLock { $0.setOpens }
         let answer = try await call("GET", "wait", query: query, timeout: timing.waitTimeout,
                                     track: tracker(run, interruptible: true))
         guard let pending = answer["pending"] as? [Any] else {
@@ -702,8 +712,8 @@ extension Mailbox {
             ids.append(id)
         }
         let withdrawn = try offerWithdrawals(answer, run: run)
-        try await reportSwitches(answer, run: run)
-        return ids.filter { !withdrawn.contains($0) }.sorted()
+        try await reportSwitches(answer, run: run, setOpens: setOpens)
+        return (ids.filter { !withdrawn.contains($0) }.sorted(), MailState(json: answer["mail"]))
     }
 
     /// Reads until a batch holds nothing new and hands on each new message. Returns the highest
@@ -713,7 +723,7 @@ extension Mailbox {
         var seen = Set<String>()
         var complete = false
         while !isStopped(run) {
-            let acks = core.withLock { $0.acks }
+            let (acks, setOpens) = core.withLock { ($0.acks, $0.setOpens) }
             var body: [String: Any] = ["limit": timing.readBatch]
             if run.onWithdrawn != nil {
                 body["withdrawals"] = true
@@ -722,7 +732,16 @@ extension Mailbox {
                                         track: tracker(run, interruptible: false))
             let batch = try parseRead(answer)
             let withdrawn = try offerWithdrawals(answer, run: run)
-            try await reportSwitches(answer, run: run)
+            try await reportSwitches(answer, run: run, setOpens: setOpens)
+            let off = batch.messages.isEmpty && batch.mail != nil && batch.mail != .open
+            core.withLock { c in
+                if c.current?.run === run {
+                    c.current?.readOff = off
+                }
+            }
+            if off {
+                break
+            }
             seen.formUnion(withdrawn)
             complete = batch.remaining == 0
             var fresh: [Message] = []

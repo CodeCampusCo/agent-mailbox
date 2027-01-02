@@ -66,6 +66,7 @@ struct RunState {
     var joined = false
     var rejoin = false
     var switches: SwitchState?  // what onSwitch was last told
+    var readOff = false  // the last read found the mailbox switched off, so it says nothing of unread mail
 }
 
 struct Core {
@@ -77,6 +78,7 @@ struct Core {
     var incomplete = false  // the last drain left unread mail it could not fetch
     var acks = 0  // acks so far, so a drain can tell that one landed during its read
     var unreachable: Unreachable?
+    var setOpens = 0  // setOpen calls so far, so the loop can tell that one ended since it asked
     var current: RunState?
     var runs = 0
     var featuresSupported = false

@@ -184,10 +184,11 @@ let messages = try box.messages(session: "my-mac", onSwitch: { state in
   `SwitchState.closed` is the agent's own switch, also while `mail` is `.paused`: `setOpen(true)`
   then returns `.paused`, as only the owner can end a pause. `MailState.rawValue` preserves
   unfamiliar values, so a `switch` over it needs a `default`.
-- `onSwitch` is called on the loop's task, at the start and on each change. A change made elsewhere to
-  `.paused` or `.closed` can take one wait hold (50 s) to arrive, and a change to `.open` arrives at once.
-  A reconnect reads the state again. The loop keeps running while the mailbox is off, and
-  `onState` still reports the connection.
+- `onSwitch` is called on the loop's task, at the start and on each change. It is also called after each
+  `setOpen`, changed or not, so the state given last, by either, is the server's (if both reach you
+  together, take the one from `onSwitch`). A change made elsewhere to `.paused` or `.closed` can take
+  one wait hold (50 s) to arrive, and a change to `.open` arrives at once. A reconnect reads the state
+  again. The loop keeps running while the mailbox is off, and `onState` still reports the connection.
 - `list()` reads the state on demand in `Directory.switches`, and each `Agent` has its own `mail`.
   `ReadResult.mail` has it too: unless it is `.open`, an empty `messages` does not mean that no mail waits.
 - A send refused because of a switch throws `refused` with `reason`: `sender_paused`, `sender_closed`,

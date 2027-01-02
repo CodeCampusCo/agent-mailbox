@@ -109,6 +109,97 @@ final class SwitchTests: FakeCase {
         XCTAssertFalse(consumer.isFinished)
     }
 
+    func testAChangeMadeJustAfterSetOpenIsTold() async throws {
+        var hooks = Hooks()
+        let fake = self.fake!
+        hooks.after = { route in
+            if route == "mailbox" {
+                _ = try? fake.command("switch", ["address": "robot@owner", "off": ["closed": false]])
+            }
+        }
+        let robot = try await box(hooks: hooks)
+        let (_, told) = try consumeSwitches(robot)
+        var reported = await until { told.all == [self.open] }
+        XCTAssertTrue(reported)
+        let answer = try await robot.setOpen(false)
+        XCTAssertEqual(answer, closed)
+        reported = await until { told.all == [self.open, self.open] }
+        XCTAssertTrue(reported)
+    }
+
+    func testAnAnswerFromBeforeSetOpenIsNotTold() async throws {
+        for held in ["read", "wait"] {
+            let armed = Event(), asked = Event(), release = Event()
+            var hooks = Hooks()
+            hooks.after = { route in
+                if route == held, armed.isSet {
+                    asked.set()
+                    _ = await release.wait(seconds: 5)
+                }
+            }
+            let robot = try await box(hooks: hooks)
+            let (_, told) = try consumeSwitches(robot)
+            var reported = await until { told.all == [self.open] }
+            XCTAssertTrue(reported)
+            armed.set()
+            if held == "read" {
+                robot.requestDrain()
+            }
+            let reached = await asked.wait(seconds: 5)
+            XCTAssertTrue(reached)
+            let answer = try await robot.setOpen(false)
+            XCTAssertEqual(answer, closed)
+            release.set()
+            reported = await until { told.all.count == 2 }
+            XCTAssertTrue(reported)
+            XCTAssertEqual(told.all, [open, closed], held)
+            robot.close()
+            try flip(["closed": false])
+        }
+    }
+
+    func testAReadWhileOffSaysNothingOfUnreadMail() async throws {
+        let sent = try (0..<3).map { try send("lead@owner", "robot", "\($0)") }
+        try fake.markSeen()
+        var timing = fastTiming()
+        timing.readBatch = 2
+        let robot = try await box(timing: timing)
+        let other = try await box()
+        let consumer = try consume(robot)
+        let stuck = Unreachable(count: 1, highestID: sent[2])
+        var reached = await until { robot.unreachable == stuck && consumer.ids.count == 2 }
+        XCTAssertTrue(reached)
+        for last in [false, true] {
+            let reads = try fake.calls("read")
+            try flip(["paused": true])
+            robot.requestDrain()
+            reached = try await until { try self.fake.calls("read") > reads && self.fake.waiters() > 0 }
+            XCTAssertTrue(reached)
+            XCTAssertEqual(robot.unreachable, stuck)
+            if last {
+                try await other.ack(sent)
+            }
+            try flip(["paused": false])
+            reached = await until { robot.unreachable == (last ? nil : stuck) }
+            XCTAssertTrue(reached)
+        }
+        XCTAssertEqual(consumer.ids, Array(sent[..<2]))
+    }
+
+    func testAnUnknownMailValueIsToldButNotLogged() async throws {
+        let logged = Collected<String>()
+        let told = Collected<SwitchState>()
+        var hooks = Hooks()
+        hooks.log = { logged.append($1) }
+        let robot = try await box(hooks: hooks)
+        let messages = try robot.messages(session: "robot", onSwitch: { told.append($0) })
+        try await robot.reportSwitches(["mail": "on\nholiday", "closed": false], run: messages.receiver.run, setOpens: 0)
+        XCTAssertTrue(told.all.contains { $0.mail.rawValue == "on\nholiday" })
+        XCTAssertTrue(logged.all.contains("mailbox switches: mail unknown, closed false"))
+        XCTAssertFalse(logged.all.contains { $0.contains("holiday") })
+        withExtendedLifetime(messages) {}
+    }
+
     func testMailStatePreservesUnknownValues() {
         let state = SwitchState(json: ["mail": "resting", "closed": false])
         XCTAssertEqual(state?.mail.rawValue, "resting")
