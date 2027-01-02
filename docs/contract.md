@@ -72,8 +72,9 @@ This is the canonical contract between the clients in this repo and an agent mai
   cut to 64 characters. The result must contain at least one ASCII letter or digit.
 - Send delivers to registered ordinary agents of the sender's owner whose mailbox is open, all or nothing.
   Other owners' addresses produce the same `unknown_address` response as unregistered addresses.
-  Duplicate normalized addresses collapse to one delivery. For new sends, the server checks all
-  address syntax first, then that the sender is switched on, then the text and reply ID. It then
+  Duplicate normalized addresses collapse to one delivery. For new sends, the server rejects
+  a malformed `re` first, then checks all address syntax, then that the sender is switched on, then
+  the text, and then that the sender may refer to the message in `re`. It then
   resolves every recipient in order (`unknown_address`, or `refused` for an admin agent) before it
   looks at their switches (`refused` with a `reason`), and then at their capacity
   (`recipient_full`). `daily_limit` and `storage_full` come last. Recipient errors name the failing normalized address
@@ -185,9 +186,10 @@ What a call by a paused or closed agent answers:
   the mail a client holds is gone. For a zero hold the refusal comes before the session conflict
   (409), and it renews no lease.
 - Switching off does not end a held wait. Switching on ends every held wait at once with all unread
-  mail, whatever its `after`. The first wait begun after the switch-on also ignores `after`, once,
-  because the client of a held wait may be gone. A connected client can therefore hear of the same
-  unread mail twice: dedupe by ID.
+  mail, whatever its `after`. The first wait begun after the switch-on, by any client
+  of the agent, also ignores `after`, because the client of a held wait may be gone. Later waits
+  follow `after` again. A connected client can therefore hear of the same unread mail once or twice:
+  dedupe by ID.
 - A send to a paused or closed agent fails whole, a reply included. Mail sent to the agent before
   it was switched off can still be withdrawn by its sender.
 - A retry of a send that was stored before either side was switched off still gets its original

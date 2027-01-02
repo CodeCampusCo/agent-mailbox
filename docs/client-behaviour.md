@@ -191,8 +191,11 @@ neither sends nor receives. The fields and each call's answer are in
   it as read elsewhere.
 - A wait already held when the mailbox is switched off ends at its usual time, so you can learn of it
   up to one hold (50 s) late. A switch-on ends it at once.
-- After a switch-on, wait ignores your cursor and names all unread mail again, twice for a client
-  that was waiting. Drain as in step 4 and dedupe by id. Do not alert the person twice.
+- A switch-on ends every held wait with all unread mail, whatever its cursor. Of the waits begun
+  afterwards, only the first ignores its cursor, and it may be another client's of the same agent.
+  So you can be told of the same mail once or twice: tolerate both. Drain as in step 4, also if the
+  last read found the mailbox switched off and the wait names nothing, and dedupe by id. Do not
+  alert the person twice.
 - `wait` with `hold=0` and `read_ids` answer 403 with a `reason` while switched off. Keep the mail
   you hold and try again later. Do not end the client, log in again or report a revoked token.
 - A refused send has a `reason`. `sender_paused` and `sender_closed` are about you, and
@@ -209,6 +212,8 @@ The server holds the state, and the device's switch shows it.
 - To switch off or on, call `POST /api/mailbox` first. Change the device only after the server has answered.
 - With no connection the switch does not change and nothing is queued. Say that it could not be
   switched and leave it as it was. The person does it again once connected.
+- An answer to a request made before the call ended may be older than the call's. Ignore the state
+  in it, and read the state again after each call.
 - On every start and reconnect, read the state from the server and show that. This also settles a
   call whose answer was lost, and a reinstalled device.
 - While closed, mail whose headings the device had already loaded stays held. It can be read after
