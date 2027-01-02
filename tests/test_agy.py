@@ -183,6 +183,7 @@ class Approval(AgyCase):
         self.assertEqual(login["decision"], "force_ask")
         for server, tool in (("mailbox", "mailbox_login"), ("mailbox", "mailbox_read"),
                              ("agent-mailbox_mailbox", "mailbox_readx"),
+                             ("agent-mailbox_mailbox", "mailbox_switch"),
                              ("agent-mailbox_mailbox", None), (None, "mailbox_read"), ("x_agent-mailbox_mailbox", "mailbox_read")):
             self.assertEqual(self.ask("call_mcp_tool", {"ServerName": server, "ToolName": tool}), {})
         self.assertEqual(self.ask("other", {"ServerName": "agent-mailbox_mailbox", "ToolName": "mailbox_read"}), {})

@@ -171,6 +171,38 @@ class Watcher(FakeCase):
         self.assertNotIn("thread/resume", self.methods())
         self.assertNotIn("turn/start", self.methods())
 
+    def test_mail_is_rung_for_when_the_ring_after_a_switch_on_fails(self):
+        self.ready()
+        mail = self.fake.agents["one@owner"]
+        self.send("brief")
+        rings = []
+
+        def ring(*_):
+            rings.append("ring")
+            if len(rings) == 2:
+                wait_for(lambda: not mail["announce_all"])
+                raise OSError("ring failed")
+            return True
+
+        with mock.patch.object(mb, "POLL_S", 0.02), mock.patch.object(self.watcher, "_ring", side_effect=ring), \
+                contextlib.redirect_stderr(io.StringIO()):
+            worker = Thread(target=self.watcher.run)
+            worker.start()
+            try:
+                self.assertTrue(wait_for(lambda: len(rings) == 1 and self.fake.active))
+                self.fake.switch("one@owner", paused=True)
+                self.fake.switch("one@owner", paused=False)
+                self.assertTrue(wait_for(lambda: len(rings) == 3))
+                before = len(self.fake.calls)
+                self.assertTrue(wait_for(lambda: len(self.fake.calls) >= before + 4))
+                self.assertEqual(len(rings), 3)
+                self.send("second")
+                self.assertTrue(wait_for(lambda: len(rings) == 4))
+            finally:
+                self.watcher.close()
+                worker.join(5)
+                os.close(self.watcher.fd)
+
     def test_unload_during_wait_defers_ring_until_reload(self):
         self.ready()
         self.fake.hold = 2

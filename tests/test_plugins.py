@@ -89,7 +89,7 @@ class ClaudePlugin(unittest.TestCase):
         with open(os.path.join(CC, "skills", "mailbox", "SKILL.md")) as f:
             text = f.read()
         self.assertTrue(text.startswith("---\nname: mailbox\n"))
-        for tool in ("mailbox_read", "mailbox_send", "mailbox_list", "mailbox_join", "mailbox_login"):
+        for tool in ("mailbox_read", "mailbox_send", "mailbox_list", "mailbox_join", "mailbox_login", "mailbox_switch"):
             self.assertIn(tool, text)
     def test_nothing_points_at_this_machine(self):
         walks = [os.walk(os.path.join(ROOT, d)) for d in ("agents", ".claude-plugin", ".agents")]
@@ -123,10 +123,10 @@ class CodexPlugin(unittest.TestCase):
         self.assertEqual(s["default_tools_approval_mode"], "approve")
         self.assertEqual(set(s["enabled_tools"]),
                          {"mailbox_login", "mailbox_join", "mailbox_send", "mailbox_read",
-                          "mailbox_list"})
+                          "mailbox_list", "mailbox_switch"})
         for name in s["enabled_tools"]:
             policy = s["tools"].get(name, {}).get("approval_mode", s["default_tools_approval_mode"])
-            self.assertEqual(policy, "prompt" if name == "mailbox_login" else "approve")
+            self.assertEqual(policy, "prompt" if name in ("mailbox_login", "mailbox_switch") else "approve")
     def test_server_passes_mailbox_dir_and_codex_home(self):
         s = load(CX, ".mcp.json")["mcpServers"]["mailbox"]
         self.assertEqual(s["env_vars"], ["AGENT_MAILBOX_DIR", "CODEX_HOME"])

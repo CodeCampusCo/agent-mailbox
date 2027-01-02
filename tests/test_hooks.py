@@ -4,11 +4,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from unittest import mock
 
 from hubcase import HubCase, mb
-from test_central import FakeCase
+from test_central import FakeCase, wait_for
 
 CORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "mailbox.py")
 ENV = {"CLAUDE_PID": str(os.getpid())}
@@ -27,7 +28,8 @@ class ClaudeHooks(FakeCase):
         login = {"tool_name": "mcp__plugin_agent-mailbox_mailbox__mailbox_login"}
         result = mb.hook("claude-code", "PreToolUse", login, ENV)
         self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "ask")
-        for other in ("mcp__plugin_agent-mailbox_mailbox__mailbox_readx", "Bash", "mcp__evil__mailbox_read"):
+        for other in ("mcp__plugin_agent-mailbox_mailbox__mailbox_switch",
+                      "mcp__plugin_agent-mailbox_mailbox__mailbox_readx", "Bash", "mcp__evil__mailbox_read"):
             self.assertIsNone(mb.hook("claude-code", "PreToolUse", {"tool_name": other}, ENV))
 
     def test_prompt_submit_announces_unmarked_mail_again(self):
@@ -55,6 +57,39 @@ class ClaudeHooks(FakeCase):
         for ev in ("SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"):
             self.assertIsNone(mb.hook("claude-code", ev, {}, ENV))
         self.assertFalse(os.path.exists(self.hub))
+
+    def test_a_switched_off_mailbox_is_told_once_and_again_when_open(self):
+        self.provision("one@owner")
+        mb.join("one", "claude-code", str(os.getpid()))
+        sender = self.redeem("lead@owner")
+        self.wire("send", {"to": ["one"], "text": "brief", "client_id": "a"}, sender)
+        prompt = lambda: mb.hook("claude-code", "UserPromptSubmit", {"prompt": "hello"}, ENV)
+        for off, words in (("paused", "Your owner has switched this agent off"),
+                           ("closed", "This agent has closed its mailbox")):
+            with self.subTest(off=off):
+                self.fake.switch("one@owner", **{off: True})
+                told = context(prompt())
+                self.assertIn("mailbox: " + words, told)
+                self.assertNotIn("lead@owner", told)
+                self.assertIsNone(prompt())
+                started = context(mb.hook("claude-code", "SessionStart", {}, ENV))
+                self.assertIn("You are in the mailbox as one@owner.", started)
+                self.assertIn(words, started)
+                self.fake.switch("one@owner", **{off: False})
+                told = context(prompt())
+                self.assertIn("mailbox: Your mailbox is open again.", told)
+                self.assertIn("`lead@owner` sent you", told)
+                self.assertNotIn("open again", context(prompt()))
+
+    def test_a_pause_over_a_closed_mailbox_is_told_as_a_change(self):
+        self.provision("one@owner")
+        mb.join("one", "codex", "t1")
+        prompt = lambda: mb.hook("codex", "UserPromptSubmit", {"session_id": "t1"}, {})
+        self.fake.switch("one@owner", closed=True)
+        self.assertIn("has closed its mailbox", context(prompt()))
+        self.fake.switch("one@owner", paused=True)
+        self.assertIn("owner has switched this agent off", context(prompt()))
+        self.assertIsNone(prompt())
 
     def test_reused_process_id_cannot_inherit_the_old_address(self):
         self.provision("one@owner")
@@ -245,6 +280,36 @@ class Monitor(FakeCase):
         self.wire("send", {"to": ["one"], "text": "brief", "client_id": "a"}, sender)
         result = subprocess.run(cmd, capture_output=True, text=True, env=env)
         self.assertEqual(result.stdout.strip(), mb.ANNOUNCE.format(frm="lead@owner"))
+
+    def test_mail_is_rung_for_when_the_ring_after_a_switch_on_fails(self):
+        self.provision("one@owner")
+        sender, key, mail = self.redeem("lead@owner"), str(os.getpid()), self.fake.agents["one@owner"]
+        self.wire("send", {"to": ["one"], "text": "x", "client_id": "x"}, sender)
+        for agent in ("claude-code", "agy"):
+            with self.subTest(agent=agent):
+                mb.join("one", agent, key, force=True)
+                mb.save_session(agent, key, dict(mb.session_state(agent, key), conversation="c"))
+                rings, stop = [], threading.Event()
+
+                def ring(*_):
+                    rings.append("ring")
+                    if len(rings) == 2:
+                        if agent == "agy":
+                            wait_for(lambda: not mail["announce_all"])
+                        raise OSError("ring failed")
+
+                with mock.patch.object(mb, "POLL_S", 0.02), contextlib.redirect_stderr(io.StringIO()):
+                    loop = threading.Thread(target=mb.wake_loop, args=(agent, key, ring, stop.wait))
+                    loop.start()
+                    try:
+                        self.assertTrue(wait_for(lambda: len(rings) == 1 and self.fake.active))
+                        self.fake.switch("one@owner", paused=True)
+                        self.fake.switch("one@owner", paused=False)
+                        self.assertTrue(wait_for(lambda: len(rings) >= 3))
+                        self.assertTrue(wait_for(lambda: self.fake.active and not mail["announce_all"]))
+                    finally:
+                        stop.set()
+                        loop.join(5)
 
     def test_watch_without_a_usable_claude_pid_is_unbound(self):
         out = io.StringIO()

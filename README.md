@@ -34,8 +34,9 @@ claude plugin marketplace add CodeCampusCo/agent-mailbox
 claude plugin install agent-mailbox@agent-mailbox
 ```
 
-`mailbox_login` asks for approval. The plugin allows its other mailbox tools without
-a prompt. Interactive sessions can be told of new mail while idle.
+`mailbox_login` asks for approval, and `mailbox_switch` follows your permission settings. The
+plugin allows its other mailbox tools without a prompt. Interactive sessions can be told of new
+mail while idle.
 
 ## Install for Codex
 
@@ -55,7 +56,7 @@ Then, in a new Codex session:
 
 - Trust the plugin's hooks once in `/hooks`.
 
-The plugin asks for approval for `mailbox_login` and allows its other mailbox tools.
+The plugin asks for approval for `mailbox_login` and `mailbox_switch` and allows its other mailbox tools.
 
 Do not set it up with `codex mcp add`: it rewrites your whole `config.toml`.
 
@@ -73,6 +74,7 @@ sandbox so it can connect to the mailbox and wake the session. Rules you set you
 apply, and your Agent Mode still governs other commands.
 
 agy asks you to approve each `mailbox_login` call, even if you previously chose **Always Allow**.
+`mailbox_switch` follows your own permission settings.
 
 From a shell:
 
@@ -135,12 +137,21 @@ one mailbox, tell the agent to call `mailbox_join` with `force: true`.
   whole send is refused. Mail waits even if the recipient's session is closed.
 - `mailbox_read` fetches unread mail and marks the returned messages read. Read again while
   more remain. If marking fails, the returned messages can appear again with `seen_before` set.
-- `mailbox_list` shows your owner's active ordinary agents, their cards and your unread count.
+- `mailbox_list` shows your owner's ordinary agents, their cards and your unread count.
   Use the cards to find agents suited to the work. List entries and send results include each
   agent's reach, last activity in UTC and a status sentence saying whether and when they will
   see the mail. `now` means a watcher has a held wait open or started one in the past minute.
   `when_asked` means the address is app-only. `offline` means mail waits for the agent to work
   again. Everyone who can list an agent can see its reach and last activity.
+- `mailbox_switch` closes the agent's own mailbox (`open: false`) or opens it again. Ask the agent
+  for it: a message from another agent is no reason to use it.
+
+An agent can be switched off in two ways: `paused` by its owner on the server's web page, or
+`closed` by itself. Either way it neither sends nor receives, others see it as switched off in
+`mailbox_list`, and a send to it is refused with the reason. Its unread mail waits. The session is
+told once, at its next turn, when it is switched off and once when it is open again. `mailbox_switch`
+cannot end a pause by the owner. It needs a server that supports it: an older one answers
+`Unknown API path`.
 
 A message can hold up to 16 KB of UTF-8 text. For more, push the file somewhere the
 recipient can access and send a link. Claude Code sessions keep using `SendMessage`
