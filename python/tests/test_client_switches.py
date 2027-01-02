@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import threading
 import time
 
@@ -82,6 +83,84 @@ class Switches(FakeCase):
         second = self.send("lead@owner", "robot", "second")["id"]
         self.assertTrue(until(lambda: got.ids == [first, second]))
         self.assertIsNone(box.error)
+
+    def watch_calls(self, box, route, after):
+        call = box._call
+
+        def watched(method, called, **kwargs):
+            answer = call(method, called, **kwargs)
+            if called == route:
+                after()
+            return answer
+
+        box._call = watched
+
+    def test_a_change_made_just_after_set_open_is_told(self):
+        box, given = self.box(), []
+        box.receive(Collector(), "s", on_switch=given.append)
+        self.assertTrue(until(lambda: given == [OPEN]))
+        self.watch_calls(box, "mailbox", lambda: self.fake.switch(box.address, closed=False))
+        self.assertEqual(box.set_open(False), CLOSED)
+        self.assertTrue(until(lambda: given == [OPEN, OPEN]))
+
+    def test_an_answer_from_before_set_open_is_not_told(self):
+        for route in ("read", "wait"):
+            with self.subTest(route=route):
+                box, given = self.box(), []
+                asked, release = threading.Event(), threading.Event()
+                box.receive(Collector(), "s", on_switch=given.append)
+                self.assertTrue(until(lambda: given == [OPEN]))
+
+                def hold():
+                    asked.set()
+                    release.wait(5)
+
+                self.watch_calls(box, route, hold)
+                if route == "read":
+                    box._request_drain()
+                self.assertTrue(asked.wait(5))
+                self.assertEqual(box.set_open(False), CLOSED)
+                release.set()
+                self.assertTrue(until(lambda: len(given) == 2))
+                self.assertEqual(given, [OPEN, CLOSED])
+                box.close()
+                self.fake.switch(box.address, closed=False)
+
+    def test_a_read_while_off_says_nothing_of_unread_mail(self):
+        box, got = self.box(timing=dataclasses.replace(FAST, read_batch=2)), Collector()
+        sent = [self.send("lead@owner", "robot", str(n))["id"] for n in range(3)]
+        for message in self.fake.mail:
+            message["seen"].add(box.address)
+        box.receive(got, "s")
+        stuck = amc.Unreachable(1, sent[2])
+        self.assertTrue(until(lambda: box.unreachable == stuck))
+
+        def read_while_off():
+            reads = self.calls("read")
+            self.fake.switch(box.address, paused=True)
+            box._request_drain()
+            self.assertTrue(until(lambda: self.calls("read") > reads and self.fake.active))
+            self.assertEqual(box.unreachable, stuck)
+
+        read_while_off()
+        self.fake.switch(box.address, paused=False)
+        self.assertTrue(until(lambda: self.fake.active))
+        self.assertEqual(box.unreachable, stuck)
+        read_while_off()
+        with self.fake.wake:
+            for message in self.fake.mail:
+                message["read"].add(box.address)
+        self.fake.switch(box.address, paused=False)
+        self.assertTrue(until(lambda: box.unreachable is None))
+        self.assertEqual(got.ids, sent[:2])
+
+    def test_an_unknown_mail_value_is_told_but_not_logged(self):
+        box, told = self.box(), []
+        box._on_switch = told.append
+        with self.assertLogs(amc.log, "INFO") as logs:
+            box._report_switches({"mail": "on\nholiday", "closed": False}, 0)
+        self.assertEqual(told, [amc.SwitchState("on\nholiday", False)])
+        self.assertEqual([record.getMessage() for record in logs.records], ["mailbox switches: mail unknown, closed False"])
 
     def test_a_lost_answer_is_settled_by_the_loop(self):
         box, told = self.box(), []

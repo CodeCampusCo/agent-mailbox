@@ -163,9 +163,11 @@ state = box.set_open(True)    # SwitchState(mail="open", closed=False)
   `SwitchState.closed` is the agent's own switch, also while `mail` is `"paused"`: `set_open(True)`
   then returns `mail="paused"`, as only the owner can end a pause.
 - Pass `on_switch=callback` to `receive` or `messages`. It gets a `SwitchState` at the start and on each
-  change. A change made elsewhere to `"paused"` or `"closed"` can take one wait hold (50 s) to
-  arrive, and a change to `"open"` arrives at once. A reconnect reads the state again. The receive
-  loop keeps running while the mailbox is off, and `on_state` still reports the connection.
+  change. It also gets one after each `set_open`, changed or not, so the state given last, by either,
+  is the server's (if both reach you together, take the one from `on_switch`). A change made elsewhere
+  to `"paused"` or `"closed"` can take one wait hold (50 s) to arrive, and a change to `"open"` arrives
+  at once. A reconnect reads the state again. The receive loop keeps running while the mailbox is off,
+  and `on_state` still reports the connection.
 - `box.list()` reads the state on demand, as `mail` and `closed`. Each listed agent has its own `mail`.
   `box.read()` returns `mail` too: unless it is `"open"`, the empty `messages` does not mean that no
   mail waits.

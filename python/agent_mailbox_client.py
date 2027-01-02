@@ -950,6 +950,8 @@ class Mailbox:
         self._session = None
         self._activity_rejoin = threading.Event()
         self._on_switch = self._switches = None  # the receive loop's callback, and what it was last told
+        self._set_opens = 0  # set_open calls so far, so the loop can tell that one ended since it asked
+        self._read_off = False  # the last read found the mailbox switched off, so it says nothing of unread mail
 
     @property
     def address(self):
@@ -1162,13 +1164,17 @@ class Mailbox:
     def set_open(self, open):
         """Open or close this agent's own mailbox. Returns the SwitchState after the call, which is
         still "paused" while the owner has switched the agent off. Makes one attempt: after
-        Offline the switch may or may not have changed, and list() says which."""
+        Offline the switch may or may not have changed, and list() says which. After each call a
+        receive loop's `on_switch` is told the server's state again, changed or not."""
         if not isinstance(open, bool):
             raise Invalid("open must be True or False")
         try:
             state = SwitchState._from_json(self._call("POST", "mailbox", body={"open": open}))
         finally:
-            self._request_drain()  # the loop reads the state again, so an older answer cannot stand
+            with self._lock:
+                self._set_opens += 1
+                self._switches = None
+            self._request_drain()
         if state is None:
             raise Offline("could not read the mailbox server's answer to a switch")
         return state
@@ -1285,7 +1291,8 @@ class Mailbox:
     def receive(self, handler, session, on_state=None, on_withdrawn=None, on_switch=None):
         """Start the receive loop in a daemon thread. `handler(message)` runs on a second daemon
         thread, one message at a time, so a slow handler never stalls waits or lease renewal.
-        `on_switch(SwitchState)` is called like on_state, at the start and on each change."""
+        `on_switch(SwitchState)` is called like on_state, at the start, on each change and after
+        each set_open()."""
         if inspect.iscoroutinefunction(on_withdrawn):
             raise TypeError("on_withdrawn must be a plain function")
         handoff = queue.SimpleQueue()
@@ -1331,7 +1338,9 @@ class Mailbox:
                 self._state.remove([message.id])
         return True
 
-    def _report_switches(self, answer):
+    def _report_switches(self, answer, set_opens):
+        """Tell on_switch what `answer` says, unless a set_open() ended since it was asked for:
+        `set_opens` is the count from before the request."""
         if self._on_switch is None or "mail" not in answer:
             return
         state = SwitchState._from_json(answer)
@@ -1339,10 +1348,13 @@ class Mailbox:
             mail = answer["mail"]
             state = (SwitchState(mail, mail == "closed") if mail in ("open", "closed") else
                      SwitchState._from_json(self._call("GET", "list", track=self._track)))
-        if state is None or state == self._switches or self._stop.is_set():
-            return
-        self._switches = state
-        log.info("mailbox switches: mail %s, closed %s", state.mail, state.closed)
+        with self._lock:
+            if (state is None or state == self._switches or set_opens != self._set_opens
+                    or self._stop.is_set()):
+                return
+            self._switches = state
+        log.info("mailbox switches: mail %s, closed %s",
+                 state.mail if state.mail in ("open", "paused", "closed") else "unknown", state.closed)
         try:
             self._on_switch(state)
         except Exception as error:
@@ -1594,16 +1606,17 @@ class Mailbox:
                     if self._activity is not _UNSET and time.monotonic() - lease_at >= 60:
                         continue
                     started = time.monotonic()
-                    pending = self._wait(session, cursor, deliver, withdrawals)
+                    pending, mail = self._wait(session, cursor, deliver, withdrawals)
                     lease_at = started
                     # Only a wait that completes resets the backoff and reports ok. A drain can
                     # pass where a proxy cuts every long poll, so it must not reset either one.
                     report("ok")
                     failures = 0
-                    if pending:
+                    if pending or (self._read_off and mail == "open"):
                         highest, seen, complete = self._drain(deliver, withdrawals)
-                        self._after_wait(pending, seen, complete)
-                        cursor = max([cursor, highest] + pending)
+                        if not self._read_off:
+                            self._after_wait(pending, seen, complete)
+                            cursor = max([cursor, highest] + pending)
                 except _Interrupted:
                     need_drain = True
                 except (Offline, Updating, Refused) as error:
@@ -1646,6 +1659,7 @@ class Mailbox:
         query = {"session": session, "after": cursor, "hold": _decimal(self.timing.hold)}
         if withdrawals:
             query["withdrawals"] = 1
+        set_opens = self._set_opens
         result = self._call("GET", "wait", query=query, read_timeout=self.timing.wait_timeout,
                             track=self._track_wait)
         pending = result.get("pending")
@@ -1653,8 +1667,8 @@ class Mailbox:
             raise Offline("could not read the mailbox server's response")
         if withdrawals:
             self._offer_withdrawals(result, deliver)
-        self._report_switches(result)
-        return sorted(p["id"] for p in pending)
+        self._report_switches(result, set_opens)
+        return sorted(p["id"] for p in pending), result.get("mail")
 
     def _drain(self, deliver, withdrawals):
         """Read until a batch holds nothing new and hand on each new message.
@@ -1663,7 +1677,7 @@ class Mailbox:
         highest, seen, complete = FIRST_ID, set(), False
         while not self._stop.is_set():
             with self._lock:
-                acks = self._acks
+                acks, set_opens = self._acks, self._set_opens
             body = {"limit": self.timing.read_batch}
             if withdrawals:
                 body["withdrawals"] = True
@@ -1674,7 +1688,10 @@ class Mailbox:
             messages = [Message.from_json(m) for m in batch]
             if withdrawals:
                 self._offer_withdrawals(result, deliver)
-            self._report_switches(result)
+            self._report_switches(result, set_opens)
+            self._read_off = not batch and result.get("mail") not in (None, "open")
+            if self._read_off:
+                break
             complete = result["remaining"] == 0
             new = []
             with self._lock:
