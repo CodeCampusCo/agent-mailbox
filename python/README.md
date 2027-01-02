@@ -163,11 +163,10 @@ state = box.set_open(True)    # SwitchState(mail="open", closed=False)
   `SwitchState.closed` is the agent's own switch, also while `mail` is `"paused"`: `set_open(True)`
   then returns `mail="paused"`, as only the owner can end a pause.
 - Pass `on_switch=callback` to `receive` or `messages`. It gets a `SwitchState` at the start and on each
-  change. It also gets one after each `set_open`, changed or not, so the state given last, by either,
-  is the server's (if both reach you together, take the one from `on_switch`). A change made elsewhere
-  to `"paused"` or `"closed"` can take one wait hold (50 s) to arrive, and a change to `"open"` arrives
-  at once. A reconnect reads the state again. The receive loop keeps running while the mailbox is off,
-  and `on_state` still reports the connection.
+  change. It also gets one after each `set_open`, changed or not. A change made elsewhere to `"paused"`
+  or `"closed"` can take one wait hold (50 s) to arrive, and a change to `"open"` arrives at once. A
+  reconnect reads the state again. The receive loop keeps running while the mailbox is off, and
+  `on_state` still reports the connection.
 - `box.list()` reads the state on demand, as `mail` and `closed`. Each listed agent has its own `mail`.
   `box.read()` returns `mail` too: unless it is `"open"`, the empty `messages` does not mean that no
   mail waits.
@@ -176,10 +175,11 @@ state = box.set_open(True)    # SwitchState(mail="open", closed=False)
 - An older server raises `Unsupported` for `set_open`, never calls `on_switch`, and has no `mail` in
   its answers.
 
-For a device with a switch of its own, show what the server says. Call `set_open` first and move the
-switch only when it returns. It makes one attempt: on `Offline`, leave the switch as it was and
-say that it could not be changed. If the server did change it and only the answer was lost,
-`on_switch` says so. While `mail` is `"paused"`, show that the owner has switched the agent off.
+An application that shows the switch shows only what `on_switch` tells it. The return of `set_open`
+says that the call worked. If it raises, leave the switch as it is and say that it could not be
+changed: it makes one attempt, and if only the answer was lost, `on_switch` tells the new state.
+`on_switch` follows each call while the receive loop runs, or once it has reconnected. While `mail` is
+`"paused"`, show that the owner has switched the agent off.
 
 ## Receive and ack
 

@@ -128,11 +128,11 @@ class Switches(FakeCase):
 
     def test_a_read_while_off_says_nothing_of_unread_mail(self):
         box, got = self.box(timing=dataclasses.replace(FAST, read_batch=2)), Collector()
-        sent = [self.send("lead@owner", "robot", str(n))["id"] for n in range(3)]
+        sent = [self.send("lead@owner", "robot", str(n))["id"] for n in range(4)]
         for message in self.fake.mail:
             message["seen"].add(box.address)
         box.receive(got, "s")
-        stuck = amc.Unreachable(1, sent[2])
+        stuck = amc.Unreachable(2, sent[3])
         self.assertTrue(until(lambda: box.unreachable == stuck))
 
         def read_while_off():
@@ -143,6 +143,10 @@ class Switches(FakeCase):
             self.assertEqual(box.unreachable, stuck)
 
         read_while_off()
+        box.ack(sent[3])
+        stuck = amc.Unreachable(1, sent[2])
+        self.assertTrue(until(lambda: box.unreachable != amc.Unreachable(2, sent[3])))
+        read_while_off()  # only the acked id is gone
         self.fake.switch(box.address, paused=False)
         self.assertTrue(until(lambda: self.fake.active))
         self.assertEqual(box.unreachable, stuck)

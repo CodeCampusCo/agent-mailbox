@@ -1164,8 +1164,9 @@ class Mailbox:
     def set_open(self, open):
         """Open or close this agent's own mailbox. Returns the SwitchState after the call, which is
         still "paused" while the owner has switched the agent off. Makes one attempt: after
-        Offline the switch may or may not have changed, and list() says which. After each call a
-        receive loop's `on_switch` is told the server's state again, changed or not."""
+        Offline the switch may or may not have changed, and list() says which. An application that
+        shows the switch shows only what `on_switch` tells it: a running receive loop calls it
+        after each set_open(), changed or not."""
         if not isinstance(open, bool):
             raise Invalid("open must be True or False")
         try:
